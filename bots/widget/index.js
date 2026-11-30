@@ -46,9 +46,9 @@ const CLOUD_SYNC_URL = 'https://api.restful-api.dev/objects/ff808181a09d98f701a1
 
 const defaultRpcConfig = {
   applicationId: '1538109455907033128',
-  rpcMode: 'custom',
-  profileLayout: 'single_4line',
-  platformName: 'YouTube Music',
+  rpcMode: 'spotify',
+  profileLayout: 'spotify_clean',
+  platformName: 'Spotify',
   type: 'LISTENING',
   name: 'Ex Nihilo',
   details: 'HOYO-MiX, MIREI',
@@ -790,9 +790,9 @@ async function parseMusicUrl(inputUrl) {
   } catch (lErr) {}
 
   return {
-    rpcMode: rpcConfig.rpcMode || 'custom',
-    profileLayout: rpcConfig.profileLayout || 'single_4line',
-    platformName: rpcConfig.platformName || 'YouTube Music',
+    rpcMode: spMeta.found ? 'spotify' : (rpcConfig.rpcMode || 'custom'),
+    profileLayout: spMeta.found ? 'spotify_clean' : (rpcConfig.profileLayout || 'single_4line'),
+    platformName: spMeta.found ? 'Spotify' : (rpcConfig.platformName || 'YouTube Music'),
     type: 'LISTENING',
     name: songName || fullTitle,
     details: artist,
@@ -870,9 +870,9 @@ app.post('/api/spotify/resolve', async (req, res) => {
 
     if (autoApply) {
       const updates = {
-        rpcMode: rpcConfig.rpcMode || 'custom',
-        profileLayout: rpcConfig.profileLayout || 'single_4line',
-        platformName: rpcConfig.platformName || 'YouTube Music',
+        rpcMode: rpcConfig.rpcMode || 'spotify',
+        profileLayout: rpcConfig.profileLayout || 'spotify_clean',
+        platformName: rpcConfig.platformName || 'Spotify',
         type: 'LISTENING',
         name: meta.trackName,
         details: meta.artistName || rpcConfig.details,
@@ -1034,9 +1034,9 @@ app.post('/api/update-config', async (req, res) => {
 
   const updates = {
     applicationId: req.body.applicationId || rpcConfig.applicationId,
-    rpcMode: req.body.rpcMode || rpcConfig.rpcMode || 'custom',
-    profileLayout: req.body.profileLayout || rpcConfig.profileLayout || 'single_4line',
-    platformName: req.body.platformName !== undefined ? req.body.platformName : (rpcConfig.platformName || 'YouTube Music'),
+    rpcMode: req.body.rpcMode || rpcConfig.rpcMode || 'spotify',
+    profileLayout: req.body.profileLayout || rpcConfig.profileLayout || 'spotify_clean',
+    platformName: req.body.platformName !== undefined ? req.body.platformName : (rpcConfig.platformName || 'Spotify'),
     type: req.body.type || rpcConfig.type,
     name: req.body.name || rpcConfig.name,
     details: req.body.details !== undefined ? req.body.details : rpcConfig.details,
@@ -1735,14 +1735,14 @@ app.get('/', (req, res) => {
               <div>
                 <label>Kiểu Thẻ Profile (Single Card Mode):</label>
                 <select id="inpProfileLayout" name="profileLayout" onchange="document.getElementById('inpRpcMode').value = this.value === 'spotify_clean' ? 'spotify' : 'custom'; updateLivePreview();">
-                  <option value="single_4line" ${rpcConfig.profileLayout !== 'spotify_clean' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Khuyên dùng)</option>
-                  <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🟢 1 Thẻ Spotify Native (Thanh trượt + Lyric tách dòng)</option>
+                  <option value="spotify_clean" ${rpcConfig.profileLayout !== 'single_4line' ? 'selected' : ''}>🟢 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Lyric tách dòng)</option>
+                  <option value="single_4line" ${rpcConfig.profileLayout === 'single_4line' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Progress Text 5s)</option>
                 </select>
-                <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'custom'}" />
+                <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'spotify'}" />
               </div>
               <div>
                 <label>Tên Nền Tảng / Header (Listening to ...):</label>
-                <input type="text" id="inpPlatformName" name="platformName" placeholder="VD: YouTube Music / Spotify" value="${rpcConfig.platformName || 'YouTube Music'}" />
+                <input type="text" id="inpPlatformName" name="platformName" placeholder="VD: Spotify / YouTube Music" value="${rpcConfig.platformName || 'Spotify'}" />
               </div>
             </div>
 
@@ -1939,9 +1939,9 @@ app.get('/', (req, res) => {
         }
 
         function fillFormWithPreset(data, previewUrl) {
-          document.getElementById('inpRpcMode').value = data.rpcMode || 'custom';
-          document.getElementById('inpProfileLayout').value = data.profileLayout || 'single_4line';
-          document.getElementById('inpPlatformName').value = data.platformName || 'YouTube Music';
+          document.getElementById('inpRpcMode').value = data.rpcMode || 'spotify';
+          document.getElementById('inpProfileLayout').value = data.profileLayout || 'spotify_clean';
+          document.getElementById('inpPlatformName').value = data.platformName || 'Spotify';
           document.getElementById('inpAlbumName').value = data.albumName || '';
           document.getElementById('inpSpotifyTrackId').value = data.spotifyTrackId || '';
           document.getElementById('inpSpotifyAlbumId').value = data.spotifyAlbumId || '';
@@ -1982,7 +1982,7 @@ app.get('/', (req, res) => {
           const btn1 = document.getElementById('inpBtn1').value;
           const type = document.getElementById('inpType').value;
           const layout = document.getElementById('inpProfileLayout').value;
-          const platformName = document.getElementById('inpPlatformName').value || 'YouTube Music';
+          const platformName = document.getElementById('inpPlatformName').value || 'Spotify';
 
           document.getElementById('pvName').innerText = name || 'Tên bài hát';
           document.getElementById('pvDetails').innerText = details;
@@ -2037,9 +2037,9 @@ app.get('/', (req, res) => {
               const d = json.data;
               resEl.innerText = '✅ Track: ' + d.trackId + (d.albumId ? ' | Album: ' + d.albumId : '');
               const formPayload = {
-                rpcMode: document.getElementById('inpRpcMode').value || 'custom',
-                profileLayout: document.getElementById('inpProfileLayout').value || 'single_4line',
-                platformName: document.getElementById('inpPlatformName').value || 'YouTube Music',
+                rpcMode: document.getElementById('inpRpcMode').value || 'spotify',
+                profileLayout: document.getElementById('inpProfileLayout').value || 'spotify_clean',
+                platformName: document.getElementById('inpPlatformName').value || 'Spotify',
                 type: 'LISTENING',
                 name: d.trackName,
                 details: d.artistName,

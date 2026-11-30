@@ -1,8 +1,8 @@
 {
   "applicationId": "1538109455907033128",
-  "rpcMode": "custom",
-  "profileLayout": "single_4line",
-  "platformName": "YouTube Music",
+  "rpcMode": "spotify",
+  "profileLayout": "spotify_clean",
+  "platformName": "Spotify",
   "type": "LISTENING",
   "name": "Ex Nihilo",
   "details": "HOYO-MiX, MIREI",

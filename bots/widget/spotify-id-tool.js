@@ -59,9 +59,9 @@ async function main() {
 
     const updated = {
       ...existing,
-      rpcMode: existing.rpcMode || 'custom',
-      profileLayout: existing.profileLayout || 'single_4line',
-      platformName: existing.platformName || 'YouTube Music',
+      rpcMode: existing.rpcMode || 'spotify',
+      profileLayout: existing.profileLayout || 'spotify_clean',
+      platformName: existing.platformName || 'Spotify',
       type: 'LISTENING',
       name: result.trackName,
       details: result.artistName || existing.details,

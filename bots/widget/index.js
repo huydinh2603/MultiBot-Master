@@ -46,6 +46,7 @@ const CLOUD_SYNC_URL = 'https://api.restful-api.dev/objects/ff808181a09d98f701a1
 
 const defaultRpcConfig = {
   applicationId: '1538109455907033128',
+  widget2ApplicationId: '463151177836658699',
   rpcMode: 'custom',
   profileLayout: 'dual_2w3',
   platformName: 'Spotify',
@@ -549,9 +550,13 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
   const trackStartMs = Math.floor(playbackStartTime);
   const trackEndMs = Math.floor(playbackStartTime + duration * 1000);
-  const appId = rpcConfig.applicationId || '1538109455907033128';
+  const appId = (rpcConfig.applicationId && rpcConfig.applicationId.trim()) || '1538109455907033128';
+  let w2AppId = (rpcConfig.widget2ApplicationId && rpcConfig.widget2ApplicationId.trim()) || '463151177836658699';
+  if (w2AppId === appId) {
+    w2AppId = appId === '463151177836658699' ? '1538109455907033128' : '463151177836658699';
+  }
 
-  // Widget 1: Ten bai hat -> Lyric -> Thanh truot 1s (The ten CHI hien Ten bai hat +1)
+  // Widget 1: Ten bai hat -> Lyric -> Thanh truot 1s (Khong gan buttons tranh xung dot timestamps tren Type 2)
   const w1 = new RichPresence(client)
     .setApplicationId(appId)
     .setType('LISTENING')
@@ -568,17 +573,39 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
       if (tooltip) w1.setAssetsLargeText(tooltip.substring(0, 128));
     } catch (e) {}
   }
-  if (rpcConfig.button1Label && rpcConfig.button1Url && rpcConfig.button1Label.trim() && rpcConfig.button1Url.trim()) {
-    try { w1.addButton(rpcConfig.button1Label.trim(), rpcConfig.button1Url.trim()); } catch (e) {}
-  }
-  if (rpcConfig.button2Label && rpcConfig.button2Url && rpcConfig.button2Label.trim() && rpcConfig.button2Url.trim()) {
-    try { w1.addButton(rpcConfig.button2Label.trim(), rpcConfig.button2Url.trim()); } catch (e) {}
-  }
   w1.status_display_type = 2;
 
-  // Widget 2 (Toi gian khong trung lap): CHI de Ten bai hat, Anh nen, va Thoi gian tich luy xanh la
+  // Widget 2 (App ID doc lap voi Widget 1 de Discord khong gop/de mat Widget 1): CHI ten bai, anh nen, thoi gian
   const w2 = new RichPresence(client)
-    .setApplicationId((rpcConfig.widget2ApplicationId && rpcConfig.widget2ApplicationId.trim()) || appId)
+    .setApplicationId(w2AppId)
+    .setType('PLAYING')
+    .setName(String(songTitle || 'Music').substring(0, 128))
+    .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
+
+  const w2Bg = (rpcConfig.widget2Image && rpcConfig.widget2Image.trim()) || coverImg;
+  if (w2Bg) {
+    try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
+  }
+  w2.status_display_type = 2;
+
+  return [w1, w2];
+}
+
+function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyricText, duration }) {
+  const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
+    (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
+  const appId = (rpcConfig.applicationId && rpcConfig.applicationId.trim()) || '1538109455907033128';
+
+  const w1 = buildSpotifyActivity(client, {
+    songTitle: lyricText || '🎵 ♪ ♫ ♪',
+    rawArtist,
+    albumPart,
+    stateText: songTitle,
+    duration
+  });
+
+  const w2 = new RichPresence(client)
+    .setApplicationId(appId)
     .setType('PLAYING')
     .setName(String(songTitle || 'Music').substring(0, 128))
     .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
@@ -608,6 +635,18 @@ function applyRPC(client) {
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
     const lyricText = resolveLyricText(activeLine, rawArtist);
     const layout = rpcConfig.profileLayout || 'dual_2w3';
+
+    if (layout === 'dual_2w2' && rpcConfig.spotifyTrackId && rpcConfig.spotifyTrackId.trim()) {
+      const [w1, w2] = buildDual2w2Activities(client, {
+        songTitle,
+        rawArtist,
+        albumPart,
+        lyricText,
+        duration
+      });
+      client.user.setPresence({ activities: [w1, w2], afk: false });
+      return;
+    }
 
     if (layout === 'dual_2w3') {
       const [w1, w2] = buildDual2w3Activities(client, {
@@ -1075,10 +1114,10 @@ app.post('/api/quick-switch', async (req, res) => {
   }
 });
 
-// API đổi nhanh kiểu hiển thị Widget (2W-3 / Spotify Clean / Single 4-Line) và ảnh nền Widget 2
+// API đổi nhanh kiểu hiển thị Widget (2W-3 / 2W-2 / Spotify Clean / Single 4-Line) và ảnh nền Widget 2
 app.post('/api/quick-layout', (req, res) => {
-  const { profileLayout, platformName, widget2Image } = req.body || {};
-  const validLayouts = ['dual_2w3', 'spotify_clean', 'single_4line'];
+  const { profileLayout, platformName, widget2Image, widget2ApplicationId } = req.body || {};
+  const validLayouts = ['dual_2w3', 'dual_2w2', 'spotify_clean', 'single_4line'];
   const updates = {};
 
   if (profileLayout && validLayouts.includes(profileLayout)) {
@@ -1087,6 +1126,7 @@ app.post('/api/quick-layout', (req, res) => {
   }
   if (platformName !== undefined) updates.platformName = String(platformName).trim() || 'Spotify';
   if (widget2Image !== undefined) updates.widget2Image = String(widget2Image).trim();
+  if (widget2ApplicationId !== undefined) updates.widget2ApplicationId = String(widget2ApplicationId).trim();
 
   saveRpcConfig(updates);
   addLog(`[Layout] Chuyển kiểu hiển thị -> ${rpcConfig.profileLayout}`);
@@ -1860,7 +1900,7 @@ app.get('/', (req, res) => {
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             <label style="margin:0;">Mô phỏng hiển thị trên Discord (Live Preview):</label>
             <span id="pvNameplate" style="font-size:12px; background:#1e1f22; border:1px solid #35373e; padding:4px 10px; border-radius:20px; color:#dbdee1;">
-              Thẻ tên: <b style="color:#23a55a;">🎵</b> <span id="pvNameplateText">${rpcConfig.name}</span> <span id="pvNameplatePlus" style="color:#949ba4;">${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? '+1' : ''}</span>
+              Thẻ tên: <b style="color:#23a55a;">🎵</b> <span id="pvNameplateText">${rpcConfig.name}</span> <span id="pvNameplatePlus" style="color:#949ba4;">${(rpcConfig.profileLayout || 'dual_2w3').startsWith('dual_') ? '+1' : ''}</span>
             </span>
           </div>
 
@@ -1881,8 +1921,8 @@ app.get('/', (req, res) => {
             </div>
           </div>
 
-          <!-- Preview Widget 2 (Chi hien thi o che do 2W-3: Chi ten bai hat, anh nen, thoi gian) -->
-          <div id="pvWidget2Box" class="preview-box" style="margin-top:8px; padding:10px 14px; background:#2b2d31; display:${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'flex' : 'none'};">
+          <!-- Preview Widget 2 (Chi hien thi o che do 2W-3 / 2W-2: Chi ten bai hat, anh nen, thoi gian) -->
+          <div id="pvWidget2Box" class="preview-box" style="margin-top:8px; padding:10px 14px; background:#2b2d31; display:${(rpcConfig.profileLayout || 'dual_2w3').startsWith('dual_') ? 'flex' : 'none'};">
             <img id="pvWidget2Image" class="preview-img" style="width:52px; height:52px;" src="${rpcConfig.widget2Image || rpcConfig.previewImage || (rpcConfig.largeImage && rpcConfig.largeImage.startsWith('spotify:') ? 'https://i.scdn.co/image/' + rpcConfig.largeImage.slice(8) : (rpcConfig.largeImage || ''))}" onerror="this.src='https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png'" />
             <div class="preview-info">
               <div id="pvWidget2Name" class="preview-name" style="font-size:14px;">${rpcConfig.name}</div>
@@ -1893,7 +1933,8 @@ app.get('/', (req, res) => {
           <!-- Chuyen nhanh kieu trinh bay 1-Click -->
           <div class="layout-pills">
             <button type="button" class="layout-pill ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'active' : ''}" data-layout="dual_2w3" onclick="switchQuickLayout('dual_2w3')">✨ 2W-3 · 2 Widget Tách Biệt</button>
-            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'spotify_clean' ? 'active' : ''}" data-layout="spotify_clean" onclick="switchQuickLayout('spotify_clean')">🟢 Spotify Clean (1 Thẻ)</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'dual_2w2' ? 'active' : ''}" data-layout="dual_2w2" onclick="switchQuickLayout('dual_2w2')">🟢 2W-2 · SpotifyRPC + 555h</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'spotify_clean' ? 'active' : ''}" data-layout="spotify_clean" onclick="switchQuickLayout('spotify_clean')">🎧 Spotify Clean (1 Thẻ)</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'single_4line' ? 'active' : ''}" data-layout="single_4line" onclick="switchQuickLayout('single_4line')">🎵 Single 4-Line (1 Thẻ)</button>
           </div>
 
@@ -2062,7 +2103,8 @@ app.get('/', (req, res) => {
                 <label>Kiểu Thẻ Profile:</label>
                 <select id="inpProfileLayout" name="profileLayout" onchange="document.getElementById('inpRpcMode').value = this.value === 'spotify_clean' ? 'spotify' : 'custom'; updateLivePreview();">
                   <option value="dual_2w3" ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'selected' : ''}>✨ 2W-3 · 2 Widget Tách Biệt (Lyric + Slider 1s &amp; Tên + Ảnh + 555h)</option>
-                  <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🟢 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Đồng hồ ghép)</option>
+                  <option value="dual_2w2" ${rpcConfig.profileLayout === 'dual_2w2' ? 'selected' : ''}>🟢 2W-2 · SpotifyRPC Slider 1s + Widget 2 (555h)</option>
+                  <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🎧 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Đồng hồ ghép)</option>
                   <option value="single_4line" ${rpcConfig.profileLayout === 'single_4line' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Progress Text 5s)</option>
                 </select>
                 <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'custom'}" />
@@ -2341,28 +2383,29 @@ app.get('/', (req, res) => {
           const coverSrc = resolvePreviewImage(spImg || imgVal, forcedImg);
           const w2Src = w2ImgVal ? resolvePreviewImage(w2ImgVal, '') : coverSrc;
 
-          document.getElementById('pvName').innerText = name || 'Tên bài hát';
-          document.getElementById('pvDetails').innerText = layout === 'dual_2w3' ? '' : details;
-          document.getElementById('pvDetails').style.display = layout === 'dual_2w3' ? 'none' : 'block';
-          document.getElementById('pvState').innerText = state || '🎵 ♪ ♫ ♪';
+          const isDual = layout === 'dual_2w3' || layout === 'dual_2w2';
+          document.getElementById('pvName').innerText = layout === 'dual_2w2' ? (state || '🎤 Lyric...') : (name || 'Tên bài hát');
+          document.getElementById('pvDetails').innerText = isDual ? '' : details;
+          document.getElementById('pvDetails').style.display = isDual ? 'none' : 'block';
+          document.getElementById('pvState').innerText = layout === 'dual_2w2' ? (name || 'Tên bài hát') : (state || '🎵 ♪ ♫ ♪');
           document.getElementById('pvImage').src = coverSrc;
-          document.getElementById('pvProgressFill').style.background = layout === 'spotify_clean' || layout === 'dual_2w3' ? '#ffffff' : '#1DB954';
+          document.getElementById('pvProgressFill').style.background = layout === 'spotify_clean' || isDual ? '#ffffff' : '#1DB954';
           const b1 = document.getElementById('pvBtn1');
           b1.innerText = btn1 || 'Nút bấm';
           b1.style.display = btn1 ? 'inline-block' : 'none';
 
           const types = { PLAYING: 'Đang chơi', LISTENING: 'Listening to ' + platformName, WATCHING: 'Đang xem', COMPETING: 'Đang thi đấu', STREAMING: 'Đang phát trực tiếp' };
-          document.getElementById('pvType').innerText = layout === 'spotify_clean' ? '🟢 Listening to Spotify' : (types[type] || 'Listening to Spotify');
+          document.getElementById('pvType').innerText = (layout === 'spotify_clean' || layout === 'dual_2w2') ? '🟢 Listening to Spotify' : (types[type] || 'Listening to Spotify');
 
           // Cap nhat Widget 2 & The ten preview
           const w2Box = document.getElementById('pvWidget2Box');
-          w2Box.style.display = layout === 'dual_2w3' ? 'flex' : 'none';
+          w2Box.style.display = isDual ? 'flex' : 'none';
           document.getElementById('pvWidget2Name').innerText = name || 'Tên bài hát';
           document.getElementById('pvWidget2Image').src = w2Src;
           document.getElementById('pvWidget2Time').innerText = formatAccClient(accBaseTimestamp);
           document.getElementById('pvSingleAccRow').style.display = layout === 'single_4line' ? 'block' : 'none';
           document.getElementById('pvNameplateText').innerText = name || 'Tên bài hát';
-          document.getElementById('pvNameplatePlus').innerText = layout === 'dual_2w3' ? '+1' : '';
+          document.getElementById('pvNameplatePlus').innerText = isDual ? '+1' : '';
 
           document.querySelectorAll('.layout-pill').forEach(btn => {
             if (btn.dataset.layout === layout) btn.classList.add('active');

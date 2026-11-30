@@ -59,8 +59,8 @@ async function main() {
 
     const updated = {
       ...existing,
-      rpcMode: existing.rpcMode || 'spotify',
-      profileLayout: existing.profileLayout || 'spotify_clean',
+      rpcMode: existing.rpcMode || 'custom',
+      profileLayout: existing.profileLayout || 'dual_2w3',
       platformName: existing.platformName || 'Spotify',
       type: 'LISTENING',
       name: result.trackName,
@@ -88,6 +88,7 @@ async function main() {
 
     const cloudData = { ...updated };
     delete cloudData.syncedLyrics;
+    delete cloudData.recentTracks;
     try {
       const r = await fetch(CLOUD_SYNC_URL, {
         method: 'PATCH',

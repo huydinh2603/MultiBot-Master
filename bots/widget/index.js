@@ -4,7 +4,7 @@ const WebSocketShard = require('discord.js-selfbot-v13/src/client/websocket/WebS
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const { resolveSpotifyMetadata, enrichSpotifyTrackById, extractSpotifyTrackId } = require('./spotify-resolver');
+const { resolveSpotifyMetadata, enrichSpotifyTrackById, extractSpotifyTrackId, extractCandidates, cleanTitleNoise, cleanArtistNoise } = require('./spotify-resolver');
 
 // Giu nguyen status_display_type (0=Name, 1=State, 2=Details) qua Discord Gateway OP 3
 ClientPresence.prototype.set = function (presence) {
@@ -46,9 +46,10 @@ const CLOUD_SYNC_URL = 'https://api.restful-api.dev/objects/ff808181a09d98f701a1
 
 const defaultRpcConfig = {
   applicationId: '1538109455907033128',
-  rpcMode: 'spotify',
-  profileLayout: 'spotify_clean',
+  rpcMode: 'custom',
+  profileLayout: 'dual_2w3',
   platformName: 'Spotify',
+  widget2Image: '',
   type: 'LISTENING',
   name: 'Ex Nihilo',
   details: 'HOYO-MiX, MIREI',
@@ -72,7 +73,8 @@ const defaultRpcConfig = {
   button1Url: 'https://open.spotify.com/track/616SbqaHgfOlrHV9KfrKi1',
   button2Label: '',
   button2Url: '',
-  previewImage: 'https://i.scdn.co/image/ab67616d0000b2734199ac448b383a22482bd097'
+  previewImage: 'https://i.scdn.co/image/ab67616d0000b2734199ac448b383a22482bd097',
+  recentTracks: []
 };
 
 // Phân giải lời bài hát định dạng LRC sang mảng timestamp [{ time: giây, text: string }]
@@ -104,42 +106,16 @@ function parseLrc(lrcText) {
   return result.sort((a, b) => a.time - b.time);
 }
 
-// Trích xuất các biến thể từ khóa tìm kiếm cho LRCLIB
-function extractCandidates(title, artist) {
-  const list = [];
-  const clean = (s) => (s || '').replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, '').replace(/feat\.?.*$/i, '').replace(/official\s*(video|audio|mv|music\s*video)/gi, '').trim();
-
-  list.push({ track: title, artist: artist });
-  list.push({ track: clean(title), artist: clean(artist) });
-
-  const parts = title.split(/[-–—|:]/);
-  if (parts.length >= 2) {
-    const left = clean(parts[0]);
-    const right = clean(parts.slice(1).join(' '));
-    list.push({ track: right, artist: left });
-    list.push({ track: right, artist: clean(artist) });
-    list.push({ track: right, artist: '' });
-    list.push({ track: left, artist: right });
-  }
-  list.push({ track: clean(title), artist: '' });
-
-  const seen = new Set();
-  return list.filter(item => {
-    const key = `${(item.track || '').toLowerCase()}|${(item.artist || '').toLowerCase()}`;
-    if (!item.track || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-// Tự động tìm kiếm Lời bài hát đồng bộ thời gian thực từ LRCLIB
-async function fetchSyncedLyrics(title, artist) {
+// Tự động tìm kiếm Lời bài hát đồng bộ thời gian thực từ LRCLIB (ưu tiên khớp tên + ca sĩ + thời lượng)
+async function fetchSyncedLyrics(title, artist, expectedDurationSec = 0) {
   try {
     const candidates = extractCandidates(title, artist);
-    for (const cand of candidates) {
+    const norm = (s) => (s || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+
+    for (const cand of candidates.slice(0, 8)) {
       if (cand.track && cand.artist) {
         const directUrl = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cand.track)}&artist_name=${encodeURIComponent(cand.artist)}`;
-        const res = await fetch(directUrl);
+        const res = await fetch(directUrl, { signal: AbortSignal.timeout(6000) });
         if (res.ok) {
           const data = await res.json();
           if (data && data.syncedLyrics) {
@@ -156,17 +132,41 @@ async function fetchSyncedLyrics(title, artist) {
       const q = `${cand.track} ${cand.artist}`.trim();
       if (q) {
         const searchUrl = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
-        const sRes = await fetch(searchUrl);
+        const sRes = await fetch(searchUrl, { signal: AbortSignal.timeout(6000) });
         if (sRes.ok) {
           const items = await sRes.json();
           if (Array.isArray(items)) {
-            const found = items.find(i => i.syncedLyrics);
-            if (found) {
+            const withLrc = items.filter(i => i.syncedLyrics);
+            if (withLrc.length > 0) {
+              const tNorm = norm(cand.track);
+              const aNorm = norm(cand.artist);
+              let best = withLrc[0];
+              let bestScore = -999;
+
+              for (const item of withLrc) {
+                let sc = 0;
+                const itNorm = norm(item.trackName);
+                const iaNorm = norm(item.artistName);
+                if (itNorm === tNorm) sc += 100;
+                else if (itNorm.includes(tNorm) || tNorm.includes(itNorm)) sc += 45;
+                if (aNorm && (iaNorm === aNorm || iaNorm.includes(aNorm) || aNorm.includes(iaNorm))) sc += 70;
+                if (expectedDurationSec > 0 && item.duration) {
+                  const diff = Math.abs(expectedDurationSec - Math.round(item.duration));
+                  if (diff <= 4) sc += 40;
+                  else if (diff <= 10) sc += 20;
+                  else if (diff > 35) sc -= 35;
+                }
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  best = item;
+                }
+              }
+
               return {
-                duration: Math.round(found.duration || 0),
-                syncedLyrics: found.syncedLyrics,
-                trackName: found.trackName,
-                artistName: found.artistName
+                duration: Math.round(best.duration || 0),
+                syncedLyrics: best.syncedLyrics,
+                trackName: best.trackName,
+                artistName: best.artistName
               };
             }
           }
@@ -292,13 +292,17 @@ async function syncConfigFromCloud() {
   // Tự động nạp Lyric từ LRCLIB nếu chưa có lời đồng bộ local
   if ((!rpcConfig.syncedLyrics || parsedLyrics.length === 0) && rpcConfig.name) {
     try {
-      const lrc = await fetchSyncedLyrics(rpcConfig.name, rpcConfig.details);
+      const lrc = await fetchSyncedLyrics(rpcConfig.name, rpcConfig.details, rpcConfig.duration);
       if (lrc && lrc.syncedLyrics) {
         rpcConfig.syncedLyrics = lrc.syncedLyrics;
         parsedLyrics = parseLrc(rpcConfig.syncedLyrics);
         addLog(`[Auto-Lyrics] Đã tự nạp ${parsedLyrics.length} dòng lời bài hát từ LRCLIB`);
       }
     } catch (err) {}
+  }
+
+  if (!Array.isArray(rpcConfig.recentTracks) || rpcConfig.recentTracks.length === 0) {
+    pushRecentTrack(rpcConfig);
   }
 
   try {
@@ -310,9 +314,33 @@ async function syncConfigFromCloud() {
   }
 }
 
+function pushRecentTrack(track) {
+  if (!track || !track.name) return;
+  const list = Array.isArray(rpcConfig.recentTracks) ? [...rpcConfig.recentTracks] : [];
+  const key = (track.spotifyTrackId || track.name || '').toLowerCase().trim();
+  const filtered = list.filter(item => ((item.spotifyTrackId || item.name || '').toLowerCase().trim()) !== key);
+  filtered.unshift({
+    name: track.name,
+    details: track.details || '',
+    albumName: track.albumName || '',
+    spotifyTrackId: track.spotifyTrackId || '',
+    spotifyAlbumId: track.spotifyAlbumId || '',
+    spotifyArtistIds: Array.isArray(track.spotifyArtistIds) ? track.spotifyArtistIds : [],
+    spotifyImage: track.spotifyImage || '',
+    largeImage: track.largeImage || track.spotifyImage || '',
+    previewImage: track.previewImage || '',
+    duration: Number(track.duration) || 217,
+    button1Label: track.button1Label || '',
+    button1Url: track.button1Url || '',
+    syncedLyrics: track.syncedLyrics || ''
+  });
+  rpcConfig.recentTracks = filtered.slice(0, 12);
+}
+
 function saveRpcConfig(newCfg) {
   rpcConfig = { ...rpcConfig, ...newCfg };
   if (!rpcConfig.startTimestamp) rpcConfig.startTimestamp = 1794022288011;
+  if (!Array.isArray(rpcConfig.recentTracks)) rpcConfig.recentTracks = [];
   if (rpcConfig.syncedLyrics !== undefined) {
     parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
   }
@@ -320,8 +348,9 @@ function saveRpcConfig(newCfg) {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
   } catch (e) {}
 
-  // Loai bo chuoi lyric qua dai (>400 ky tu) va nen artistIds khi day len restful-api.dev
+  // Loai bo chuoi lyric qua dai (>400 ky tu) va recentTracks khi day len restful-api.dev
   const cloudPayload = { ...rpcConfig };
+  delete cloudPayload.recentTracks;
   if (cloudPayload.syncedLyrics && cloudPayload.syncedLyrics.length > 400) {
     delete cloudPayload.syncedLyrics;
   }
@@ -515,6 +544,54 @@ function buildListeningRichPresence(client, { headerName, detailsText, stateText
   return rpc;
 }
 
+function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, albumPart, lyricText, duration }) {
+  const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
+    (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
+  const trackStartMs = Math.floor(playbackStartTime);
+  const trackEndMs = Math.floor(playbackStartTime + duration * 1000);
+  const appId = rpcConfig.applicationId || '1538109455907033128';
+
+  // Widget 1: Ten bai hat -> Lyric -> Thanh truot 1s (The ten CHI hien Ten bai hat +1)
+  const w1 = new RichPresence(client)
+    .setApplicationId(appId)
+    .setType('LISTENING')
+    .setName(String(platformTitle || 'Spotify').substring(0, 128))
+    .setDetails(String(songTitle || 'Music').substring(0, 128))
+    .setState(String(lyricText || '🎵 ♪ ♫ ♪').substring(0, 128))
+    .setStartTimestamp(trackStartMs)
+    .setEndTimestamp(trackEndMs);
+
+  if (coverImg) {
+    try {
+      w1.setAssetsLargeImage(coverImg);
+      const tooltip = albumPart && albumPart !== songTitle ? `${rawArtist} • ${albumPart}` : rawArtist;
+      if (tooltip) w1.setAssetsLargeText(tooltip.substring(0, 128));
+    } catch (e) {}
+  }
+  if (rpcConfig.button1Label && rpcConfig.button1Url && rpcConfig.button1Label.trim() && rpcConfig.button1Url.trim()) {
+    try { w1.addButton(rpcConfig.button1Label.trim(), rpcConfig.button1Url.trim()); } catch (e) {}
+  }
+  if (rpcConfig.button2Label && rpcConfig.button2Url && rpcConfig.button2Label.trim() && rpcConfig.button2Url.trim()) {
+    try { w1.addButton(rpcConfig.button2Label.trim(), rpcConfig.button2Url.trim()); } catch (e) {}
+  }
+  w1.status_display_type = 2;
+
+  // Widget 2 (Toi gian khong trung lap): CHI de Ten bai hat, Anh nen, va Thoi gian tich luy xanh la
+  const w2 = new RichPresence(client)
+    .setApplicationId((rpcConfig.widget2ApplicationId && rpcConfig.widget2ApplicationId.trim()) || appId)
+    .setType('PLAYING')
+    .setName(String(songTitle || 'Music').substring(0, 128))
+    .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
+
+  const w2Bg = (rpcConfig.widget2Image && rpcConfig.widget2Image.trim()) || coverImg;
+  if (w2Bg) {
+    try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
+  }
+  w2.status_display_type = 2;
+
+  return [w1, w2];
+}
+
 function applyRPC(client) {
   if (!client || !client.user) return;
   try {
@@ -525,17 +602,31 @@ function applyRPC(client) {
     const { duration, songElapsed } = syncPlaybackWindow();
     const activeLine = getCurrentLyricLine(songElapsed);
     const songTitle = rpcConfig.name || 'Ex Nihilo';
-    const platformTitle = (rpcConfig.platformName && rpcConfig.platformName.trim()) || 'YouTube Music';
+    const platformTitle = (rpcConfig.platformName && rpcConfig.platformName.trim()) || 'Spotify';
     const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
     const albumPart = rpcConfig.albumName || rpcConfig.largeText || '';
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
     const lyricText = resolveLyricText(activeLine, rawArtist);
-    const useSpotifyCard = (rpcConfig.rpcMode === 'spotify' || rpcConfig.profileLayout === 'spotify_clean') &&
-      rpcConfig.profileLayout !== 'single_4line' &&
+    const layout = rpcConfig.profileLayout || 'dual_2w3';
+
+    if (layout === 'dual_2w3') {
+      const [w1, w2] = buildDual2w3Activities(client, {
+        songTitle,
+        platformTitle,
+        rawArtist,
+        albumPart,
+        lyricText,
+        duration
+      });
+      client.user.setPresence({ activities: [w1, w2], afk: false });
+      return;
+    }
+
+    const useSpotifyCard = (rpcConfig.rpcMode === 'spotify' || layout === 'spotify_clean') &&
+      layout !== 'single_4line' &&
       rpcConfig.spotifyTrackId && rpcConfig.spotifyTrackId.trim();
 
     if (useSpotifyCard) {
-      // 1 THẺ SPOTIFY NATIVE TÁCH DÒNG (Dòng 1: Chỉ tên bài hát | Dòng 2: Đồng hồ xanh & Lyric | Dưới: Thanh trượt)
       const cleanState = rpcConfig.showTimestamp !== false
         ? `🟢 ${accTime} | ${lyricText}`
         : lyricText;
@@ -552,9 +643,7 @@ function applyRPC(client) {
       return;
     }
 
-    // MẶC ĐỊNH: 1 THẺ DUY NHẤT TÁCH 4 DÒNG RÕ RÀNG + BỘ ĐẾM THỜI GIAN MÀU XANH NATIVE 555H
-    // Header: Listening to YouTube Music | Dòng 1: Ex Nihilo (Thẻ tên cũng chỉ hiện 🎵 Ex Nihilo)
-    // Dòng 2: 🎤 Lyric (hoặc 🎵 ♪ ♫ ♪) | Dòng 3: Thanh tiến trình + Ca sĩ | Dòng 4: 🎵 555:xx:xx màu xanh
+    // single_4line: 1 the tach 4 dong + bo dem xanh native
     const progressBar = formatProgressBar(songElapsed, duration, 7);
     const row3Text = rawArtist ? `${progressBar} • ${rawArtist}` : progressBar;
 
@@ -780,7 +869,7 @@ async function parseMusicUrl(inputUrl) {
   // Tự động tìm kiếm Lời bài hát đồng bộ từ LRCLIB
   let syncedLyrics = '';
   try {
-    const lyricsData = await fetchSyncedLyrics(songName, artist);
+    const lyricsData = await fetchSyncedLyrics(songName, artist, detectedDuration);
     if (lyricsData && lyricsData.syncedLyrics) {
       syncedLyrics = lyricsData.syncedLyrics;
       if (!detectedDuration && lyricsData.duration) {
@@ -789,10 +878,11 @@ async function parseMusicUrl(inputUrl) {
     }
   } catch (lErr) {}
 
+  const activeLayout = rpcConfig.profileLayout || 'dual_2w3';
   return {
-    rpcMode: spMeta.found ? 'spotify' : (rpcConfig.rpcMode || 'custom'),
-    profileLayout: spMeta.found ? 'spotify_clean' : (rpcConfig.profileLayout || 'single_4line'),
-    platformName: spMeta.found ? 'Spotify' : (rpcConfig.platformName || 'YouTube Music'),
+    rpcMode: activeLayout === 'spotify_clean' && spMeta.found ? 'spotify' : (rpcConfig.rpcMode || 'custom'),
+    profileLayout: activeLayout,
+    platformName: rpcConfig.platformName || (spMeta.found ? 'Spotify' : 'YouTube Music'),
     type: 'LISTENING',
     name: songName || fullTitle,
     details: artist,
@@ -819,6 +909,16 @@ async function parseMusicUrl(inputUrl) {
   };
 }
 
+function applyResolvedTrack(updates, logLabel = 'Track') {
+  playbackStartTime = Date.now();
+  pushRecentTrack({ ...rpcConfig, ...updates });
+  saveRpcConfig(updates);
+  addLog(`[${logLabel}] Đã chuyển sang "${updates.name}" (${updates.details || ''}) | Spotify ID: ${updates.spotifyTrackId || 'N/A'} | Lời: ${parsedLyrics.length} dòng`);
+  if (currentClient && currentClient.user) {
+    applyRPC(currentClient);
+  }
+}
+
 // API tự động nhận diện bài hát từ Link
 app.post('/api/parse-music', async (req, res) => {
   try {
@@ -826,21 +926,16 @@ app.post('/api/parse-music', async (req, res) => {
     const info = await parseMusicUrl(url);
 
     if (req.body.autoApply) {
-      playbackStartTime = Date.now();
-      saveRpcConfig(info);
-      addLog(`[Auto-Music] Đã nhận diện "${info.name}" (${info.details}) | Spotify ID: ${info.spotifyTrackId || 'N/A'} | Lời: ${parsedLyrics.length} dòng`);
-      if (currentClient && currentClient.user) {
-        applyRPC(currentClient);
-      }
+      applyResolvedTrack(info, 'Auto-Music');
     }
 
-    return res.json({ success: true, data: info });
+    return res.json({ success: true, data: info, recentTracks: rpcConfig.recentTracks || [] });
   } catch (err) {
     return res.status(400).json({ success: false, error: err.message });
   }
 });
 
-// API Công cụ Tự Động Nhận Diện Spotify ID (Từ tên bài hát, ca sĩ hoặc bất kỳ URL nào)
+// API Công cụ Tự Động Nhận Diện Spotify ID & Metadata (Hỗ trợ cả gợi ý nhiều bản)
 app.post('/api/spotify/resolve', async (req, res) => {
   try {
     const { url, query, track, artist, autoApply, fetchLyrics } = req.body || {};
@@ -849,14 +944,14 @@ app.post('/api/spotify/resolve', async (req, res) => {
     }
 
     const meta = await resolveSpotifyMetadata({ url, query, track, artist });
-    if (!meta || !meta.found) {
-      return res.status(404).json({ success: false, error: 'Không tìm thấy Spotify ID khớp với bài hát này.', partial: meta });
+    if (!meta || (!meta.found && !meta.metadataFound)) {
+      return res.status(404).json({ success: false, error: 'Không tìm thấy thông tin phù hợp cho bài hát này.', partial: meta });
     }
 
     let syncedLyrics = '';
     if (fetchLyrics !== false) {
       try {
-        const lrc = await fetchSyncedLyrics(meta.trackName, meta.artistName);
+        const lrc = await fetchSyncedLyrics(meta.trackName, meta.artistName, meta.durationSec);
         if (lrc && lrc.syncedLyrics) {
           syncedLyrics = lrc.syncedLyrics;
         }
@@ -869,43 +964,146 @@ app.post('/api/spotify/resolve', async (req, res) => {
     };
 
     if (autoApply) {
+      const activeLayout = rpcConfig.profileLayout || 'dual_2w3';
+      const cover = meta.spotifyImage || meta.previewImage || rpcConfig.largeImage;
       const updates = {
-        rpcMode: rpcConfig.rpcMode || 'spotify',
-        profileLayout: rpcConfig.profileLayout || 'spotify_clean',
+        rpcMode: activeLayout === 'spotify_clean' && meta.found ? 'spotify' : 'custom',
+        profileLayout: activeLayout,
         platformName: rpcConfig.platformName || 'Spotify',
         type: 'LISTENING',
         name: meta.trackName,
         details: meta.artistName || rpcConfig.details,
         albumName: meta.albumName || '',
         state: '🎵 ♪ ♫ ♪',
-        spotifyTrackId: meta.trackId,
+        spotifyTrackId: meta.trackId || '',
         spotifyAlbumId: meta.albumId || '',
         spotifyArtistIds: meta.artistIds || [],
         spotifyImage: meta.spotifyImage || '',
-        largeImage: meta.spotifyImage || rpcConfig.largeImage,
+        largeImage: cover,
         largeText: meta.albumName || meta.trackName,
         previewImage: meta.previewImage || rpcConfig.previewImage,
         duration: meta.durationSec || rpcConfig.duration || 217,
         startTimestamp: rpcConfig.startTimestamp || 1794022288011,
-        button1Label: 'Nghe trên Spotify',
-        button1Url: meta.spotifyUrl
+        button1Label: meta.spotifyUrl ? 'Nghe trên Spotify' : (meta.youtubeVideoId ? 'Nghe trên YouTube' : ''),
+        button1Url: meta.spotifyUrl || (meta.youtubeVideoId ? `https://www.youtube.com/watch?v=${meta.youtubeVideoId}` : '')
       };
       if (syncedLyrics) {
         updates.syncedLyrics = syncedLyrics;
         updates.realtimeLyrics = true;
+      } else {
+        updates.syncedLyrics = '';
+        updates.realtimeLyrics = false;
       }
-      playbackStartTime = Date.now();
-      saveRpcConfig(updates);
-      addLog(`[Auto-ID] Đã tự động nhận diện & bật Spotify Native cho "${meta.trackName}" (ID: ${meta.trackId})`);
-      if (currentClient && currentClient.user) {
-        applyRPC(currentClient);
-      }
+      applyResolvedTrack(updates, 'Auto-ID');
     }
 
-    return res.json({ success: true, data: payload });
+    return res.json({ success: true, data: payload, recentTracks: rpcConfig.recentTracks || [] });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// API chuyển nhanh 1-click theo Track ID gợi ý hoặc bài trong lịch sử Dashboard
+app.post('/api/quick-switch', async (req, res) => {
+  try {
+    const body = req.body || {};
+    let trackData = { ...body };
+
+    if (body.spotifyTrackId && !body.name) {
+      const enriched = await enrichSpotifyTrackById(body.spotifyTrackId);
+      if (!enriched || !enriched.found) {
+        return res.status(404).json({ success: false, error: 'Không lấy được metadata từ Spotify Track ID này' });
+      }
+      trackData = {
+        name: enriched.trackName,
+        details: enriched.artistName,
+        albumName: enriched.albumName,
+        spotifyTrackId: enriched.trackId,
+        spotifyAlbumId: enriched.albumId,
+        spotifyArtistIds: enriched.artistIds,
+        spotifyImage: enriched.spotifyImage,
+        largeImage: enriched.spotifyImage || enriched.previewImage,
+        previewImage: enriched.previewImage,
+        duration: enriched.durationSec || 217,
+        button1Label: 'Nghe trên Spotify',
+        button1Url: enriched.spotifyUrl
+      };
+    }
+
+    if (!trackData.name) {
+      return res.status(400).json({ success: false, error: 'Thiếu tên bài hát để chuyển đổi' });
+    }
+
+    if (!trackData.syncedLyrics) {
+      try {
+        const lrc = await fetchSyncedLyrics(trackData.name, trackData.details, trackData.duration);
+        if (lrc && lrc.syncedLyrics) {
+          trackData.syncedLyrics = lrc.syncedLyrics;
+          if (!trackData.duration && lrc.duration) trackData.duration = lrc.duration;
+        }
+      } catch (e) {}
+    }
+
+    const activeLayout = rpcConfig.profileLayout || 'dual_2w3';
+    const updates = {
+      rpcMode: activeLayout === 'spotify_clean' && trackData.spotifyTrackId ? 'spotify' : 'custom',
+      profileLayout: activeLayout,
+      type: 'LISTENING',
+      name: trackData.name,
+      details: trackData.details || '',
+      albumName: trackData.albumName || '',
+      state: '🎵 ♪ ♫ ♪',
+      spotifyTrackId: trackData.spotifyTrackId || '',
+      spotifyAlbumId: trackData.spotifyAlbumId || '',
+      spotifyArtistIds: Array.isArray(trackData.spotifyArtistIds) ? trackData.spotifyArtistIds : [],
+      spotifyImage: trackData.spotifyImage || '',
+      largeImage: trackData.largeImage || trackData.spotifyImage || trackData.previewImage || '',
+      largeText: trackData.albumName || trackData.name,
+      previewImage: trackData.previewImage || '',
+      duration: Number(trackData.duration) || 217,
+      syncedLyrics: trackData.syncedLyrics || '',
+      realtimeLyrics: Boolean(trackData.syncedLyrics),
+      button1Label: trackData.button1Label || (trackData.spotifyTrackId ? 'Nghe trên Spotify' : ''),
+      button1Url: trackData.button1Url || (trackData.spotifyTrackId ? `https://open.spotify.com/track/${trackData.spotifyTrackId}` : ''),
+      startTimestamp: rpcConfig.startTimestamp || 1794022288011
+    };
+
+    applyResolvedTrack(updates, 'QuickSwitch');
+    return res.json({ success: true, message: `Đã chuyển sang "${updates.name}"`, rpcConfig, recentTracks: rpcConfig.recentTracks || [] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// API đổi nhanh kiểu hiển thị Widget (2W-3 / Spotify Clean / Single 4-Line) và ảnh nền Widget 2
+app.post('/api/quick-layout', (req, res) => {
+  const { profileLayout, platformName, widget2Image } = req.body || {};
+  const validLayouts = ['dual_2w3', 'spotify_clean', 'single_4line'];
+  const updates = {};
+
+  if (profileLayout && validLayouts.includes(profileLayout)) {
+    updates.profileLayout = profileLayout;
+    updates.rpcMode = profileLayout === 'spotify_clean' ? 'spotify' : 'custom';
+  }
+  if (platformName !== undefined) updates.platformName = String(platformName).trim() || 'Spotify';
+  if (widget2Image !== undefined) updates.widget2Image = String(widget2Image).trim();
+
+  saveRpcConfig(updates);
+  addLog(`[Layout] Chuyển kiểu hiển thị -> ${rpcConfig.profileLayout}`);
+  if (currentClient && currentClient.user) applyRPC(currentClient);
+
+  return res.json({ success: true, rpcConfig });
+});
+
+app.get('/api/recent-tracks', (req, res) => {
+  res.json({ success: true, recentTracks: rpcConfig.recentTracks || [] });
+});
+
+app.post('/api/recent-tracks/delete', (req, res) => {
+  const key = String(req.body?.key || '').toLowerCase().trim();
+  const next = (rpcConfig.recentTracks || []).filter(item => ((item.spotifyTrackId || item.name || '').toLowerCase().trim()) !== key);
+  saveRpcConfig({ recentTracks: next });
+  res.json({ success: true, recentTracks: rpcConfig.recentTracks || [] });
 });
 
 app.get('/api/update-token', async (req, res) => {
@@ -970,7 +1168,8 @@ app.post('/api/lyrics/search', async (req, res) => {
   try {
     const track = req.body.track || rpcConfig.name;
     const artist = req.body.artist || rpcConfig.details;
-    const data = await fetchSyncedLyrics(track, artist);
+    const dur = parseInt(req.body.duration, 10) || rpcConfig.duration || 0;
+    const data = await fetchSyncedLyrics(track, artist, dur);
     if (!data || !data.syncedLyrics) {
       return res.status(404).json({ success: false, error: 'Không tìm thấy lời bài hát đồng bộ trên LRCLIB' });
     }
@@ -1001,8 +1200,9 @@ app.get('/api/lyrics/live', (req, res) => {
   const { duration, songElapsed } = syncPlaybackWindow();
   const currentLine = getCurrentLyricLine(songElapsed);
   res.json({
-    rpcMode: rpcConfig.rpcMode || 'spotify',
-    profileLayout: rpcConfig.profileLayout || 'dual',
+    rpcMode: rpcConfig.rpcMode || 'custom',
+    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
+    widget2Image: rpcConfig.widget2Image || '',
     name: rpcConfig.name,
     details: rpcConfig.details,
     albumName: rpcConfig.albumName || '',
@@ -1032,11 +1232,13 @@ app.post('/api/update-config', async (req, res) => {
       : String(req.body.spotifyArtistIds).split(',').map(s => s.trim()).filter(Boolean);
   }
 
+  const nextLayout = req.body.profileLayout || rpcConfig.profileLayout || 'dual_2w3';
   const updates = {
     applicationId: req.body.applicationId || rpcConfig.applicationId,
-    rpcMode: req.body.rpcMode || rpcConfig.rpcMode || 'spotify',
-    profileLayout: req.body.profileLayout || rpcConfig.profileLayout || 'spotify_clean',
+    rpcMode: req.body.rpcMode || (nextLayout === 'spotify_clean' ? 'spotify' : 'custom'),
+    profileLayout: nextLayout,
     platformName: req.body.platformName !== undefined ? req.body.platformName : (rpcConfig.platformName || 'Spotify'),
+    widget2Image: req.body.widget2Image !== undefined ? String(req.body.widget2Image).trim() : (rpcConfig.widget2Image || ''),
     type: req.body.type || rpcConfig.type,
     name: req.body.name || rpcConfig.name,
     details: req.body.details !== undefined ? req.body.details : rpcConfig.details,
@@ -1066,14 +1268,15 @@ app.post('/api/update-config', async (req, res) => {
   if (!updates.spotifyTrackId || trackChanged) {
     try {
       const autoRes = await resolveSpotifyMetadata({ track: updates.name, artist: updates.details });
-      if (autoRes && autoRes.found) {
-        updates.spotifyTrackId = autoRes.trackId;
+      if (autoRes && (autoRes.found || autoRes.metadataFound)) {
+        updates.spotifyTrackId = autoRes.trackId || '';
         updates.spotifyAlbumId = autoRes.albumId || '';
         updates.spotifyArtistIds = autoRes.artistIds || [];
         updates.spotifyImage = autoRes.spotifyImage || '';
         if (autoRes.albumName && !updates.albumName) updates.albumName = autoRes.albumName;
-        if (!updates.largeImage || trackChanged) updates.largeImage = autoRes.spotifyImage || updates.largeImage;
-        addLog(`[Auto-ID] Tự động nhận diện Spotify ID cho "${updates.name}": ${autoRes.trackId}`);
+        if (!updates.largeImage || trackChanged) updates.largeImage = autoRes.spotifyImage || autoRes.previewImage || updates.largeImage;
+        if (trackChanged && autoRes.durationSec) updates.duration = autoRes.durationSec;
+        addLog(`[Auto-ID] Tự động nhận diện "${updates.name}": ${autoRes.trackId || 'Fallback Art'}`);
       }
     } catch (e) {}
   } else if (updates.spotifyTrackId && updates.spotifyTrackId !== rpcConfig.spotifyTrackId) {
@@ -1087,8 +1290,9 @@ app.post('/api/update-config', async (req, res) => {
     } catch (e) {}
   }
 
+  pushRecentTrack(updates);
   saveRpcConfig(updates);
-  addLog(`[Cấu hình] Đã cập nhật Widget (${updates.rpcMode}): "${updates.name}"`);
+  addLog(`[Cấu hình] Đã cập nhật Widget (${updates.profileLayout}): "${updates.name}"`);
 
   if (currentClient && currentClient.user) {
     applyRPC(currentClient);
@@ -1542,6 +1746,98 @@ app.get('/', (req, res) => {
           background: #5865f2;
           transition: width 0.2s linear;
         }
+        .layout-pills {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          margin-top: 12px;
+        }
+        .layout-pill {
+          background: #2b2d31;
+          color: #dbdee1;
+          border: 1px solid #3f4147;
+          padding: 7px 12px;
+          border-radius: 8px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.15s ease;
+        }
+        .layout-pill:hover {
+          border-color: #5865f2;
+        }
+        .layout-pill.active {
+          background: #5865f2;
+          color: #ffffff;
+          border-color: #5865f2;
+        }
+        .quick-tracks-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+          gap: 8px;
+          margin-top: 10px;
+        }
+        .track-chip {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          background: #1e1f22;
+          border: 1px solid #35373e;
+          border-radius: 8px;
+          padding: 8px;
+          cursor: pointer;
+          transition: all 0.15s ease;
+          position: relative;
+        }
+        .track-chip:hover {
+          border-color: #1DB954;
+          background: #26282e;
+        }
+        .track-chip.active {
+          border-color: #23a55a;
+          background: rgba(35, 165, 90, 0.12);
+        }
+        .track-chip img {
+          width: 40px;
+          height: 40px;
+          border-radius: 6px;
+          object-fit: cover;
+          flex-shrink: 0;
+        }
+        .track-chip-del {
+          background: transparent;
+          border: none;
+          color: #949ba4;
+          font-size: 12px;
+          cursor: pointer;
+          padding: 2px 5px;
+        }
+        .track-chip-del:hover {
+          color: #f23f43;
+        }
+        .alt-matches {
+          margin-top: 10px;
+          display: none;
+          gap: 8px;
+          flex-direction: column;
+          background: #1e1f22;
+          border: 1px solid #35373e;
+          border-radius: 8px;
+          padding: 10px;
+        }
+        .alt-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 6px 8px;
+          border-radius: 6px;
+          background: #2b2d31;
+          cursor: pointer;
+        }
+        .alt-item:hover {
+          background: #35373e;
+        }
       </style>
     </head>
     <body>
@@ -1559,25 +1855,100 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
-        <!-- Khung xem trước trực quan -->
+        <!-- Khung xem trước trực quan + Chuyển nhanh chế độ -->
         <div class="card">
-          <label>Mô phỏng hiển thị trên Discord (Live Preview):</label>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <label style="margin:0;">Mô phỏng hiển thị trên Discord (Live Preview):</label>
+            <span id="pvNameplate" style="font-size:12px; background:#1e1f22; border:1px solid #35373e; padding:4px 10px; border-radius:20px; color:#dbdee1;">
+              Thẻ tên: <b style="color:#23a55a;">🎵</b> <span id="pvNameplateText">${rpcConfig.name}</span> <span id="pvNameplatePlus" style="color:#949ba4;">${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? '+1' : ''}</span>
+            </span>
+          </div>
+
           <div class="preview-box">
             <img id="pvImage" class="preview-img" src="${rpcConfig.previewImage || (rpcConfig.largeImage && rpcConfig.largeImage.startsWith('spotify:') ? 'https://i.scdn.co/image/' + rpcConfig.largeImage.slice(8) : (rpcConfig.largeImage || ''))}" onerror="this.src='https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png'" />
             <div class="preview-info">
-              <div id="pvType" class="preview-type">${rpcConfig.profileLayout === 'spotify_clean' ? '🟢 Listening to Spotify' : 'Listening to ' + (rpcConfig.platformName || 'YouTube Music')}</div>
+              <div id="pvType" class="preview-type">${rpcConfig.profileLayout === 'spotify_clean' ? '🟢 Listening to Spotify' : 'Listening to ' + (rpcConfig.platformName || 'Spotify')}</div>
               <div id="pvName" class="preview-name">${rpcConfig.name}</div>
               <div id="pvDetails" class="preview-details">${rpcConfig.details || ''}</div>
               <div id="pvState" class="preview-state">🎵 ♪ ♫ ♪</div>
               <div id="pvTimeline" class="pv-timeline-container">
                 <span id="pvTimeElapsed" class="pv-time">0:00</span>
-                <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill" style="background:#1DB954;"></div></div>
+                <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill" style="background:#ffffff;"></div></div>
                 <span id="pvTimeTotal" class="pv-time">0:00</span>
               </div>
-              <div style="margin-top:6px; font-size:12px; color:#23a55a; font-weight:bold;">🎵 ${formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011)}</div>
+              <div id="pvSingleAccRow" style="margin-top:6px; font-size:12px; color:#23a55a; font-weight:bold; display:${rpcConfig.profileLayout === 'single_4line' ? 'block' : 'none'};">${formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011)}</div>
               <div id="pvBtn1" class="preview-btn" style="${rpcConfig.button1Label ? '' : 'display:none;'}">${rpcConfig.button1Label || 'Nút bấm'}</div>
             </div>
           </div>
+
+          <!-- Preview Widget 2 (Chi hien thi o che do 2W-3: Chi ten bai hat, anh nen, thoi gian) -->
+          <div id="pvWidget2Box" class="preview-box" style="margin-top:8px; padding:10px 14px; background:#2b2d31; display:${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'flex' : 'none'};">
+            <img id="pvWidget2Image" class="preview-img" style="width:52px; height:52px;" src="${rpcConfig.widget2Image || rpcConfig.previewImage || (rpcConfig.largeImage && rpcConfig.largeImage.startsWith('spotify:') ? 'https://i.scdn.co/image/' + rpcConfig.largeImage.slice(8) : (rpcConfig.largeImage || ''))}" onerror="this.src='https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png'" />
+            <div class="preview-info">
+              <div id="pvWidget2Name" class="preview-name" style="font-size:14px;">${rpcConfig.name}</div>
+              <div id="pvWidget2Time" style="margin-top:4px; font-size:12px; color:#23a55a; font-weight:bold; font-family:monospace;">${formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011)}</div>
+            </div>
+          </div>
+
+          <!-- Chuyen nhanh kieu trinh bay 1-Click -->
+          <div class="layout-pills">
+            <button type="button" class="layout-pill ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'active' : ''}" data-layout="dual_2w3" onclick="switchQuickLayout('dual_2w3')">✨ 2W-3 · 2 Widget Tách Biệt</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'spotify_clean' ? 'active' : ''}" data-layout="spotify_clean" onclick="switchQuickLayout('spotify_clean')">🟢 Spotify Clean (1 Thẻ)</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'single_4line' ? 'active' : ''}" data-layout="single_4line" onclick="switchQuickLayout('single_4line')">🎵 Single 4-Line (1 Thẻ)</button>
+          </div>
+
+          <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" id="inpWidget2ImageQuick" placeholder="Ảnh nền riêng cho Widget 2 (để trống = tự theo ảnh bìa bài hát)..." value="${rpcConfig.widget2Image || ''}" style="flex:1; margin-bottom:0; padding:8px 10px; font-size:12px;" />
+            <button type="button" id="btnApplyWidget2Bg" class="btn-sm" style="background:#3f4147; color:#fff;">🖼️ Đặt Ảnh Nền W2</button>
+          </div>
+        </div>
+
+        <!-- CHUYỂN BÀI NHANH & NHẬN DIỆN THÔNG MINH ĐA NGUỒN -->
+        <div class="card card-magic" style="border-color: #1DB954;">
+          <h3 style="margin-top: 0; color: #1DB954; display: flex; align-items: center; gap: 8px;">
+            ⚡ Nhận Diện & Chuyển Bài Hát Nhanh (1-Click Switcher)
+          </h3>
+          <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px;">
+            Nhập <b>Tên bài hát - Ca sĩ</b> hoặc dán link <b>YouTube / Spotify / SoundCloud</b>. Hệ thống tự lọc nhiễu tiêu đề, đối chiếu iTunes/Deezer/Stats.fm và tự nạp lời LRCLIB.
+          </p>
+
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <input type="text" id="spotifyQueryInput" placeholder="Nhập tên bài hát (VD: Wildfire - HOYO-MiX) hoặc dán link YouTube / Spotify..." style="flex: 1; margin-bottom: 0;" />
+            <button type="button" id="btnResolveSpotify" class="btn-magic" style="background: #1DB954;">🔍 Tìm & Đổi Bài Ngay</button>
+          </div>
+          <div style="margin-top: 8px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap;">
+            <label style="text-transform: none; font-size: 12px; cursor: pointer;">
+              <input type="checkbox" id="chkSpotifyAutoApply" checked style="width: auto; margin-right: 6px; vertical-align: middle;" />
+              Tự động áp dụng lên Discord &amp; tìm lời LRCLIB ngay
+            </label>
+            <span id="spotifyResolveResult" style="font-size: 12px; color: #1DB954; font-family: monospace;">
+              ${rpcConfig.spotifyTrackId ? 'ID hiện tại: ' + rpcConfig.spotifyTrackId : 'Sẵn sàng nhận diện'}
+            </span>
+          </div>
+
+          <!-- Gợi ý các phiên bản khớp khác (bấm 1-click để đổi nếu #1 chưa đúng ý) -->
+          <div id="altMatchesBox" class="alt-matches"></div>
+
+          <!-- Kệ bài hát gần đây: 1 click chuyển bài ngay -->
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <label style="margin:0;">🎵 Bài Hát Gần Đây (Bấm 1-Click để chuyển ngay):</label>
+            </div>
+            <div id="recentTracksGrid" class="quick-tracks-grid"></div>
+          </div>
+
+          <!-- Tùy chọn phụ tách link trực tiếp -->
+          <details style="margin-top:12px;">
+            <summary style="cursor:pointer; font-size:12px; color:#949ba4;">🔗 Dùng trình bóc link trực tiếp (nếu muốn giữ nguyên metadata gốc YouTube/SoundCloud)</summary>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top:8px;">
+              <input type="text" id="musicUrlInput" placeholder="Dán link YouTube, YouTube Music hoặc Spotify..." style="flex: 1; margin-bottom: 0;" />
+              <button type="button" id="btnParseMusic" class="btn-magic">⚡ Đổi Theo Link</button>
+            </div>
+            <label style="text-transform: none; font-size: 12px; cursor: pointer; display:inline-block; margin-top:6px;">
+              <input type="checkbox" id="chkAutoApply" checked style="width: auto; margin-right: 6px; vertical-align: middle;" />
+              Tự động áp dụng lên Discord ngay
+            </label>
+          </details>
         </div>
 
         <!-- BẢNG ĐIỀU KHIỂN TIẾN TRÌNH & LỜI BÀI HÁT THỜI GIAN THỰC -->
@@ -1649,51 +2020,6 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
-        <!-- TÍNH NĂNG MỚI: CÔNG CỤ TỰ ĐỘNG NHẬN DIỆN SPOTIFY ID (AUTO-ID TOOL) -->
-        <div class="card card-magic" style="border-color: #1DB954;">
-          <h3 style="margin-top: 0; color: #1DB954; display: flex; align-items: center; gap: 8px;">
-            🟢 Công Cụ Tự Động Nhận Diện Spotify ID (Phương án 2 Hybrid)
-          </h3>
-          <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 14px;">
-            Nhập <b>Tên bài hát - Ca sĩ</b> (VD: <i>Ex Nihilo - HOYO-MiX</i>) hoặc dán link <b>YouTube / Spotify</b>. Công cụ tự động dò tìm <b>Track ID, Album ID, Artist IDs, Cover Spotify & Lời LRCLIB</b> để bật thanh trượt xanh Spotify đồng thời giữ nguyên giờ tích lũy!
-          </p>
-
-          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-            <input type="text" id="spotifyQueryInput" placeholder="Nhập tên bài hát (VD: Ex Nihilo - HOYO-MiX) hoặc link YouTube/Spotify..." style="flex: 1; margin-bottom: 0;" />
-            <button type="button" id="btnResolveSpotify" class="btn-magic" style="background: #1DB954;">🔍 Tự Nhận Diện Spotify ID</button>
-          </div>
-          <div style="margin-top: 8px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap;">
-            <label style="text-transform: none; font-size: 12px; cursor: pointer;">
-              <input type="checkbox" id="chkSpotifyAutoApply" checked style="width: auto; margin-right: 6px; vertical-align: middle;" />
-              Tự động kích hoạt lên Discord & tìm lời LRCLIB ngay
-            </label>
-            <span id="spotifyResolveResult" style="font-size: 12px; color: #1DB954; font-family: monospace;">
-              ${rpcConfig.spotifyTrackId ? 'ID hiện tại: ' + rpcConfig.spotifyTrackId : 'Chưa có Spotify ID'}
-            </span>
-          </div>
-        </div>
-
-        <!-- TÍNH NĂNG MỚI: DÁN LINK TỰ ĐỘNG NHẬN DIỆN BÀI HÁT -->
-        <div class="card card-magic">
-          <h3 style="margin-top: 0; color: #23a55a; display: flex; align-items: center; gap: 8px;">
-            ✨ Tự Động Nhận Diện Bài Hát Bằng Link (1-Click)
-          </h3>
-          <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 14px;">
-            Chỉ cần dán link <b>YouTube</b>, <b>YouTube Music</b> hoặc <b>Spotify</b> vào ô dưới đây. Hệ thống sẽ <b>tự động trích xuất tên bài hát, ca sĩ, ảnh bìa, Spotify ID và tạo nút nghe nhạc lên Discord chỉ trong 1 giây!</b>
-          </p>
-
-          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-            <input type="text" id="musicUrlInput" placeholder="Dán link bài hát vào đây (VD: https://www.youtube.com/watch?v=... hoặc Spotify...)" style="flex: 1; margin-bottom: 0;" />
-            <button type="button" id="btnParseMusic" class="btn-magic">⚡ Nhận Diện & Đổi Bài Ngay</button>
-          </div>
-          <div style="margin-top: 8px;">
-            <label style="text-transform: none; font-size: 12px; cursor: pointer;">
-              <input type="checkbox" id="chkAutoApply" checked style="width: auto; margin-right: 6px; vertical-align: middle;" />
-              Tự động áp dụng lên Discord ngay sau khi nhận diện
-            </label>
-          </div>
-        </div>
-
         <!-- KHU VỰC QUẢN LÝ PRESET VĨNH VIỄN -->
         <div class="card" style="border: 1px solid #5865f2;">
           <h3 style="margin-top: 0; color: #5865f2;">📁 Bộ Quản Lý Preset (Lưu trữ vĩnh viễn không sợ mất)</h3>
@@ -1733,12 +2059,13 @@ app.get('/', (req, res) => {
 
             <div class="grid-2">
               <div>
-                <label>Kiểu Thẻ Profile (Single Card Mode):</label>
+                <label>Kiểu Thẻ Profile:</label>
                 <select id="inpProfileLayout" name="profileLayout" onchange="document.getElementById('inpRpcMode').value = this.value === 'spotify_clean' ? 'spotify' : 'custom'; updateLivePreview();">
-                  <option value="spotify_clean" ${rpcConfig.profileLayout !== 'single_4line' ? 'selected' : ''}>🟢 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Lyric tách dòng)</option>
+                  <option value="dual_2w3" ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'selected' : ''}>✨ 2W-3 · 2 Widget Tách Biệt (Lyric + Slider 1s &amp; Tên + Ảnh + 555h)</option>
+                  <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🟢 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Đồng hồ ghép)</option>
                   <option value="single_4line" ${rpcConfig.profileLayout === 'single_4line' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Progress Text 5s)</option>
                 </select>
-                <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'spotify'}" />
+                <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'custom'}" />
               </div>
               <div>
                 <label>Tên Nền Tảng / Header (Listening to ...):</label>
@@ -1748,8 +2075,8 @@ app.get('/', (req, res) => {
 
             <div class="grid-2">
               <div>
-                <label>Tên Album (Album Name):</label>
-                <input type="text" id="inpAlbumName" name="albumName" placeholder="VD: Let There Be Laughter" value="${rpcConfig.albumName || ''}" />
+                <label>Ảnh Nền Riêng Cho Widget 2 (Tùy chọn):</label>
+                <input type="text" id="inpWidget2Image" name="widget2Image" placeholder="Để trống = dùng ảnh bìa bài hát" value="${rpcConfig.widget2Image || ''}" />
               </div>
               <div>
                 <label>Spotify Track ID (Tự động hoặc nhập tay):</label>
@@ -1759,19 +2086,19 @@ app.get('/', (req, res) => {
 
             <div class="grid-2">
               <div>
-                <label>Spotify Album ID:</label>
-                <input type="text" id="inpSpotifyAlbumId" name="spotifyAlbumId" placeholder="VD: 6IR9yubTDgxoRwgRRZoBPh" value="${rpcConfig.spotifyAlbumId || ''}" />
+                <label>Tên Album (Album Name):</label>
+                <input type="text" id="inpAlbumName" name="albumName" placeholder="VD: Let There Be Laughter" value="${rpcConfig.albumName || ''}" />
               </div>
               <div>
-                <label>Spotify Image Asset (spotify:...):</label>
-                <input type="text" id="inpSpotifyImage" name="spotifyImage" placeholder="VD: spotify:ab67616d..." value="${rpcConfig.spotifyImage || ''}" />
+                <label>Spotify Album ID:</label>
+                <input type="text" id="inpSpotifyAlbumId" name="spotifyAlbumId" placeholder="VD: 6IR9yubTDgxoRwgRRZoBPh" value="${rpcConfig.spotifyAlbumId || ''}" />
               </div>
             </div>
 
             <div class="grid-2">
               <div>
-                <label>Spotify Artist IDs (Ngăn cách dấu phẩy):</label>
-                <input type="text" id="inpSpotifyArtistIds" name="spotifyArtistIds" placeholder="VD: 2YvlK6lKiKVjXxsjvNbnqg, ..." value="${Array.isArray(rpcConfig.spotifyArtistIds) ? rpcConfig.spotifyArtistIds.join(', ') : (rpcConfig.spotifyArtistIds || '')}" />
+                <label>Spotify Image Asset (spotify:...):</label>
+                <input type="text" id="inpSpotifyImage" name="spotifyImage" placeholder="VD: spotify:ab67616d..." value="${rpcConfig.spotifyImage || ''}" />
               </div>
               <div>
                 <label>Chú thích ảnh bìa (Large Text):</label>
@@ -1781,8 +2108,8 @@ app.get('/', (req, res) => {
 
             <div class="grid-2">
               <div>
-                <label>Tên Bài Hát (Name):</label>
-                <input type="text" id="inpName" name="name" value="${rpcConfig.name}" required />
+                <label>Spotify Artist IDs (Ngăn cách dấu phẩy):</label>
+                <input type="text" id="inpSpotifyArtistIds" name="spotifyArtistIds" placeholder="VD: 2YvlK6lKiKVjXxsjvNbnqg, ..." value="${Array.isArray(rpcConfig.spotifyArtistIds) ? rpcConfig.spotifyArtistIds.join(', ') : (rpcConfig.spotifyArtistIds || '')}" />
               </div>
               <div>
                 <label>Loại Hoạt Động (Activity Type):</label>
@@ -1798,9 +2125,14 @@ app.get('/', (req, res) => {
 
             <div class="grid-2">
               <div>
-                <label>Ca sĩ / Nghệ sĩ (Details):</label>
-                <input type="text" id="inpDetails" name="details" placeholder="VD: Rick Astley / Lost Lullaby" value="${rpcConfig.details || ''}" />
+                <label>Tên Bài Hát (Name):</label>
+                <input type="text" id="inpName" name="name" value="${rpcConfig.name}" required />
               </div>
+              <div>
+                <label>Ca sĩ / Nghệ sĩ (Details):</label>
+                <input type="text" id="inpDetails" name="details" placeholder="VD: HOYO-MiX, MIREI" value="${rpcConfig.details || ''}" />
+              </div>
+            </div>
               <div>
                 <label>Nền tảng / Album (State):</label>
                 <input type="text" id="inpState" name="state" placeholder="VD: YouTube Music / Spotify" value="${rpcConfig.state || ''}" />
@@ -1938,10 +2270,30 @@ app.get('/', (req, res) => {
           return imgVal || '';
         }
 
+        let recentTracksClient = ${JSON.stringify(rpcConfig.recentTracks || [])};
+        const accBaseTimestamp = ${Number(rpcConfig.startTimestamp) || 1794022288011};
+
+        function formatAccClient(baseMs) {
+          const total = Math.max(0, Math.floor((Date.now() - baseMs) / 1000));
+          const h = Math.floor(total / 3600);
+          const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+          const s = String(total % 60).padStart(2, '0');
+          return h + ':' + m + ':' + s;
+        }
+
+        function escHtml(str) {
+          return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
         function fillFormWithPreset(data, previewUrl) {
-          document.getElementById('inpRpcMode').value = data.rpcMode || 'spotify';
-          document.getElementById('inpProfileLayout').value = data.profileLayout || 'spotify_clean';
+          const nextLayout = data.profileLayout || 'dual_2w3';
+          document.getElementById('inpRpcMode').value = data.rpcMode || (nextLayout === 'spotify_clean' ? 'spotify' : 'custom');
+          document.getElementById('inpProfileLayout').value = nextLayout;
           document.getElementById('inpPlatformName').value = data.platformName || 'Spotify';
+          if (data.widget2Image !== undefined) {
+            document.getElementById('inpWidget2Image').value = data.widget2Image || '';
+            document.getElementById('inpWidget2ImageQuick').value = data.widget2Image || '';
+          }
           document.getElementById('inpAlbumName').value = data.albumName || '';
           document.getElementById('inpSpotifyTrackId').value = data.spotifyTrackId || '';
           document.getElementById('inpSpotifyAlbumId').value = data.spotifyAlbumId || '';
@@ -1971,6 +2323,7 @@ app.get('/', (req, res) => {
             renderLyricsBox();
           }
           updateLivePreview(previewUrl);
+          renderRecentTracks();
         }
 
         function updateLivePreview(forcedImg) {
@@ -1979,30 +2332,187 @@ app.get('/', (req, res) => {
           const state = document.getElementById('inpState').value;
           const imgVal = document.getElementById('inpImage').value;
           const spImg = document.getElementById('inpSpotifyImage').value;
+          const w2ImgVal = (document.getElementById('inpWidget2Image')?.value || '').trim();
           const btn1 = document.getElementById('inpBtn1').value;
           const type = document.getElementById('inpType').value;
-          const layout = document.getElementById('inpProfileLayout').value;
+          const layout = document.getElementById('inpProfileLayout').value || 'dual_2w3';
           const platformName = document.getElementById('inpPlatformName').value || 'Spotify';
 
+          const coverSrc = resolvePreviewImage(spImg || imgVal, forcedImg);
+          const w2Src = w2ImgVal ? resolvePreviewImage(w2ImgVal, '') : coverSrc;
+
           document.getElementById('pvName').innerText = name || 'Tên bài hát';
-          document.getElementById('pvDetails').innerText = details;
-          document.getElementById('pvState').innerText = state;
-          document.getElementById('pvImage').src = resolvePreviewImage(spImg || imgVal, forcedImg);
-          document.getElementById('pvProgressFill').style.background = '#1DB954';
+          document.getElementById('pvDetails').innerText = layout === 'dual_2w3' ? '' : details;
+          document.getElementById('pvDetails').style.display = layout === 'dual_2w3' ? 'none' : 'block';
+          document.getElementById('pvState').innerText = state || '🎵 ♪ ♫ ♪';
+          document.getElementById('pvImage').src = coverSrc;
+          document.getElementById('pvProgressFill').style.background = layout === 'spotify_clean' || layout === 'dual_2w3' ? '#ffffff' : '#1DB954';
           const b1 = document.getElementById('pvBtn1');
           b1.innerText = btn1 || 'Nút bấm';
           b1.style.display = btn1 ? 'inline-block' : 'none';
 
           const types = { PLAYING: 'Đang chơi', LISTENING: 'Listening to ' + platformName, WATCHING: 'Đang xem', COMPETING: 'Đang thi đấu', STREAMING: 'Đang phát trực tiếp' };
-          document.getElementById('pvType').innerText = layout === 'spotify_clean' ? '🟢 Listening to Spotify' : (types[type] || 'Listening to YouTube Music');
+          document.getElementById('pvType').innerText = layout === 'spotify_clean' ? '🟢 Listening to Spotify' : (types[type] || 'Listening to Spotify');
+
+          // Cap nhat Widget 2 & The ten preview
+          const w2Box = document.getElementById('pvWidget2Box');
+          w2Box.style.display = layout === 'dual_2w3' ? 'flex' : 'none';
+          document.getElementById('pvWidget2Name').innerText = name || 'Tên bài hát';
+          document.getElementById('pvWidget2Image').src = w2Src;
+          document.getElementById('pvWidget2Time').innerText = formatAccClient(accBaseTimestamp);
+          document.getElementById('pvSingleAccRow').style.display = layout === 'single_4line' ? 'block' : 'none';
+          document.getElementById('pvNameplateText').innerText = name || 'Tên bài hát';
+          document.getElementById('pvNameplatePlus').innerText = layout === 'dual_2w3' ? '+1' : '';
+
+          document.querySelectorAll('.layout-pill').forEach(btn => {
+            if (btn.dataset.layout === layout) btn.classList.add('active');
+            else btn.classList.remove('active');
+          });
         }
 
-        ['inpName', 'inpDetails', 'inpState', 'inpImage', 'inpBtn1', 'inpSpotifyImage', 'inpAlbumName', 'inpPlatformName'].forEach(id => {
+        ['inpName', 'inpDetails', 'inpState', 'inpImage', 'inpBtn1', 'inpSpotifyImage', 'inpAlbumName', 'inpPlatformName', 'inpWidget2Image'].forEach(id => {
           const el = document.getElementById(id);
           if (el) el.addEventListener('input', () => updateLivePreview());
         });
+        document.getElementById('inpWidget2ImageQuick').addEventListener('input', (e) => {
+          document.getElementById('inpWidget2Image').value = e.target.value;
+          updateLivePreview();
+        });
         document.getElementById('inpType').addEventListener('change', () => updateLivePreview());
         document.getElementById('inpProfileLayout').addEventListener('change', () => updateLivePreview());
+
+        async function switchQuickLayout(layout) {
+          document.getElementById('inpProfileLayout').value = layout;
+          document.getElementById('inpRpcMode').value = layout === 'spotify_clean' ? 'spotify' : 'custom';
+          updateLivePreview();
+          try {
+            const res = await fetch('/api/quick-layout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                profileLayout: layout,
+                platformName: document.getElementById('inpPlatformName').value,
+                widget2Image: document.getElementById('inpWidget2ImageQuick').value
+              })
+            });
+            const json = await res.json();
+            if (json.success) {
+              showToast('✨ Đã chuyển chế độ hiển thị: ' + layout);
+            }
+          } catch (e) {
+            showToast('❌ Lỗi đổi kiểu hiển thị', true);
+          }
+        }
+
+        document.getElementById('btnApplyWidget2Bg').onclick = async () => {
+          const w2Img = document.getElementById('inpWidget2ImageQuick').value.trim();
+          document.getElementById('inpWidget2Image').value = w2Img;
+          updateLivePreview();
+          try {
+            const res = await fetch('/api/quick-layout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ widget2Image: w2Img })
+            });
+            const json = await res.json();
+            if (json.success) showToast(w2Img ? '🖼️ Đã đặt ảnh nền riêng cho Widget 2!' : '🖼️ Đã đưa Widget 2 về dùng ảnh bìa bài hát!');
+          } catch (e) {
+            showToast('❌ Lỗi cập nhật ảnh nền Widget 2', true);
+          }
+        };
+
+        async function quickSwitchTrack(trackPayload) {
+          showToast('⚡ Đang chuyển sang "' + (trackPayload.name || trackPayload.trackName || '...') + '"...');
+          try {
+            const res = await fetch('/api/quick-switch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(trackPayload)
+            });
+            const json = await res.json();
+            if (json.success && json.rpcConfig) {
+              if (Array.isArray(json.recentTracks)) recentTracksClient = json.recentTracks;
+              startTimestampClient = Date.now();
+              fillFormWithPreset(json.rpcConfig, json.rpcConfig.previewImage);
+              showToast('🎵 ' + json.message);
+            } else {
+              showToast('❌ ' + (json.error || 'Không thể chuyển bài'), true);
+            }
+          } catch (e) {
+            showToast('❌ Lỗi kết nối khi chuyển bài', true);
+          }
+        }
+
+        function renderRecentTracks() {
+          const grid = document.getElementById('recentTracksGrid');
+          if (!grid) return;
+          const activeId = (document.getElementById('inpSpotifyTrackId')?.value || '').trim().toLowerCase();
+          const activeName = (document.getElementById('inpName')?.value || '').trim().toLowerCase();
+          if (!recentTracksClient || recentTracksClient.length === 0) {
+            grid.innerHTML = '<div style="font-size:12px; color:#949ba4;">Chưa có lịch sử bài hát. Hãy tìm hoặc dán link ở trên để tự động lưu.</div>';
+            return;
+          }
+          grid.innerHTML = '';
+          recentTracksClient.forEach(item => {
+            const itemKey = (item.spotifyTrackId || item.name || '').trim().toLowerCase();
+            const isActive = (activeId && itemKey === activeId) || (!activeId && item.name && item.name.toLowerCase() === activeName);
+            const chip = document.createElement('div');
+            chip.className = 'track-chip' + (isActive ? ' active' : '');
+            const cover = resolvePreviewImage(item.spotifyImage || item.largeImage, item.previewImage);
+            chip.innerHTML =
+              '<img src="' + escHtml(cover) + '" onerror="this.hidden=true" />' +
+              '<div style="min-width:0; flex:1;">' +
+                '<div style="font-size:13px; font-weight:600; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + escHtml(item.name) + '</div>' +
+                '<div style="font-size:11px; color:#b5bac1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + escHtml(item.details || 'Music') + ' · ' + formatTime(item.duration || 0) + '</div>' +
+              '</div>' +
+              '<button type="button" class="track-chip-del" title="Xóa khỏi kệ">✕</button>';
+
+            chip.onclick = (e) => {
+              if (e.target.classList.contains('track-chip-del')) return;
+              quickSwitchTrack(item);
+            };
+            chip.querySelector('.track-chip-del').onclick = async (e) => {
+              e.stopPropagation();
+              try {
+                const res = await fetch('/api/recent-tracks/delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ key: item.spotifyTrackId || item.name })
+                });
+                const json = await res.json();
+                if (json.success) {
+                  recentTracksClient = json.recentTracks || [];
+                  renderRecentTracks();
+                }
+              } catch (err) {}
+            };
+            grid.appendChild(chip);
+          });
+        }
+
+        function renderAlternatives(alts) {
+          const box = document.getElementById('altMatchesBox');
+          if (!box) return;
+          if (!Array.isArray(alts) || alts.length === 0) {
+            box.style.display = 'none';
+            box.innerHTML = '';
+            return;
+          }
+          box.style.display = 'flex';
+          box.innerHTML = '<div style="font-size:12px; font-weight:600; color:#b5bac1;">🔎 Kết quả tương tự (bấm 1-click để đổi nếu bản trên chưa đúng):</div>';
+          alts.forEach(alt => {
+            const row = document.createElement('div');
+            row.className = 'alt-item';
+            row.innerHTML =
+              '<div style="min-width:0; flex:1;">' +
+                '<div style="font-size:12px; font-weight:600; color:#fff;">' + escHtml(alt.trackName) + '</div>' +
+                '<div style="font-size:11px; color:#949ba4;">' + escHtml(alt.artistName) + (alt.durationSec ? ' · ' + formatTime(alt.durationSec) : '') + '</div>' +
+              '</div>' +
+              '<span style="font-size:11px; color:#1DB954; font-weight:bold;">▶ Chọn bản này</span>';
+            row.onclick = () => quickSwitchTrack({ spotifyTrackId: alt.trackId });
+            box.appendChild(row);
+          });
+        }
 
         function showToast(msg, isError = false) {
           const toast = document.getElementById('toast');
@@ -2012,7 +2522,7 @@ app.get('/', (req, res) => {
           setTimeout(() => toast.style.display = 'none', 4000);
         }
 
-        // CÔNG CỤ TỰ ĐỘNG NHẬN DIỆN SPOTIFY ID
+        // CÔNG CỤ HỢP NHẤT NHẬN DIỆN BÀI HÁT & SPOTIFY ID (LINK HOẶC TÊN BÀI)
         async function handleResolveSpotify() {
           const q = (document.getElementById('spotifyQueryInput').value || '').trim();
           const autoApply = document.getElementById('chkSpotifyAutoApply').checked;
@@ -2021,10 +2531,11 @@ app.get('/', (req, res) => {
             return;
           }
 
-          const isUrl = /^https?:\/\//i.test(q) || q.startsWith('spotify:track:');
+          const qLower = q.toLowerCase();
+          const isUrl = qLower.startsWith('http://') || qLower.startsWith('https://') || qLower.startsWith('spotify:track:');
           const resEl = document.getElementById('spotifyResolveResult');
-          resEl.innerText = '⏳ Đang dò tìm Spotify Track ID, Album ID, Artist IDs...';
-          showToast('🔍 Đang tự động nhận diện Spotify ID...');
+          resEl.innerText = '⏳ Đang nhận diện đa nguồn (Spotify / iTunes / Deezer / Stats.fm)...';
+          showToast('🔍 Đang nhận diện bài hát...');
 
           try {
             const res = await fetch('/api/spotify/resolve', {
@@ -2035,42 +2546,46 @@ app.get('/', (req, res) => {
             const json = await res.json();
             if (json.success && json.data) {
               const d = json.data;
-              resEl.innerText = '✅ Track: ' + d.trackId + (d.albumId ? ' | Album: ' + d.albumId : '');
+              if (Array.isArray(json.recentTracks)) recentTracksClient = json.recentTracks;
+              resEl.innerText = (d.trackId ? '✅ Spotify ID: ' + d.trackId : '✅ Đã nhận diện metadata (Ảnh & Thời lượng)') + (d.albumName ? ' | Album: ' + d.albumName : '');
+              const activeLayout = document.getElementById('inpProfileLayout').value || 'dual_2w3';
               const formPayload = {
-                rpcMode: document.getElementById('inpRpcMode').value || 'spotify',
-                profileLayout: document.getElementById('inpProfileLayout').value || 'spotify_clean',
+                rpcMode: activeLayout === 'spotify_clean' && d.trackId ? 'spotify' : 'custom',
+                profileLayout: activeLayout,
                 platformName: document.getElementById('inpPlatformName').value || 'Spotify',
                 type: 'LISTENING',
                 name: d.trackName,
                 details: d.artistName,
                 albumName: d.albumName,
                 state: '🎵 ♪ ♫ ♪',
-                spotifyTrackId: d.trackId,
-                spotifyAlbumId: d.albumId,
-                spotifyArtistIds: d.artistIds,
-                spotifyImage: d.spotifyImage,
-                largeImage: d.spotifyImage,
+                spotifyTrackId: d.trackId || '',
+                spotifyAlbumId: d.albumId || '',
+                spotifyArtistIds: d.artistIds || [],
+                spotifyImage: d.spotifyImage || '',
+                largeImage: d.spotifyImage || d.previewImage || '',
                 largeText: d.albumName || d.trackName,
-                button1Label: 'Nghe trên Spotify',
-                button1Url: d.spotifyUrl,
+                button1Label: d.spotifyUrl ? 'Nghe trên Spotify' : '',
+                button1Url: d.spotifyUrl || '',
                 duration: d.durationSec,
                 syncedLyrics: d.syncedLyrics || ''
               };
+              renderAlternatives(d.alternatives || []);
               fillFormWithPreset(formPayload, d.previewImage);
               if (autoApply) {
                 startTimestampClient = Date.now();
                 localStorage.setItem('discord_widget_last_applied', JSON.stringify(formPayload));
-                showToast('🟢 Đã bật Spotify Native cho "' + d.trackName + '" (ID: ' + d.trackId + ')!');
+                showToast('⚡ Đã chuyển sang "' + d.trackName + '"!');
               } else {
-                showToast('✅ Đã tìm thấy ID: ' + d.trackId + '! Hãy bấm Áp Dụng Lên Discord.');
+                showToast('✅ Đã tìm thấy "' + d.trackName + '"! Bấm Áp Dụng hoặc chọn bản gợi ý.');
               }
             } else {
-              resEl.innerText = '❌ Không tìm thấy Spotify ID phù hợp';
-              showToast('❌ ' + (json.error || 'Không tìm thấy trên Spotify'), true);
+              renderAlternatives([]);
+              resEl.innerText = '❌ Không tìm thấy bài hát phù hợp';
+              showToast('❌ ' + (json.error || 'Không tìm thấy bài hát'), true);
             }
           } catch (e) {
             resEl.innerText = '❌ Lỗi kết nối';
-            showToast('❌ Không thể kết nối API nhận diện ID', true);
+            showToast('❌ Không thể kết nối API nhận diện bài hát', true);
           }
         }
 
@@ -2078,8 +2593,17 @@ app.get('/', (req, res) => {
         document.getElementById('spotifyQueryInput').addEventListener('keydown', (e) => {
           if (e.key === 'Enter') { e.preventDefault(); handleResolveSpotify(); }
         });
+        document.getElementById('spotifyQueryInput').addEventListener('paste', () => {
+          setTimeout(() => {
+            const val = (document.getElementById('spotifyQueryInput').value || '').trim();
+            const valLower = val.toLowerCase();
+            if (valLower.startsWith('http://') || valLower.startsWith('https://') || valLower.startsWith('spotify:track:')) {
+              handleResolveSpotify();
+            }
+          }, 150);
+        });
 
-        // TỰ ĐỘNG NHẬN DIỆN BÀI HÁT TỪ LINK
+        // TỰ ĐỘNG NHẬN DIỆN BÀI HÁT TỪ LINK TRỰC TIẾP
         async function handleParseMusic() {
           const urlInput = document.getElementById('musicUrlInput');
           const url = (urlInput.value || '').trim();
@@ -2089,7 +2613,7 @@ app.get('/', (req, res) => {
           }
 
           const autoApply = document.getElementById('chkAutoApply').checked;
-          showToast('⏳ Đang nhận diện bài hát & Spotify ID từ đường link...');
+          showToast('⏳ Đang nhận diện bài hát từ đường link...');
 
           try {
             const res = await fetch('/api/parse-music', {
@@ -2100,10 +2624,10 @@ app.get('/', (req, res) => {
             const json = await res.json();
             if (json.success && json.data) {
               const info = json.data;
+              if (Array.isArray(json.recentTracks)) recentTracksClient = json.recentTracks;
               fillFormWithPreset(info, info.previewImage);
               if (autoApply) startTimestampClient = Date.now();
 
-              // Tự động lưu bài này vào Preset & LocalStorage
               localStorage.setItem('discord_widget_last_applied', JSON.stringify(info));
               const presets = getStoredPresets();
               presets[info.name] = info;
@@ -2289,9 +2813,9 @@ app.get('/', (req, res) => {
 
         function parseLrcClient(text) {
           if (!text) return [];
-          const lines = text.split('\n');
+          const lines = String(text).split('\\n');
           const res = [];
-          const regex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+          const regex = /\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]/g;
           for (const line of lines) {
             const tr = line.trim();
             if (!tr) continue;
@@ -2304,7 +2828,7 @@ app.get('/', (req, res) => {
               const ms = m[3] ? parseInt(m[3].padEnd(3, '0').substring(0, 3), 10) : 0;
               times.push(min * 60 + sec + ms / 1000);
             }
-            const cleanText = tr.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
+            const cleanText = tr.replace(/\\[\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?\\]/g, '').trim();
             if (times.length > 0 && cleanText) {
               for (const t of times) res.push({ time: t, text: cleanText });
             }
@@ -2373,6 +2897,12 @@ app.get('/', (req, res) => {
           document.getElementById('playerTotalTime').innerText = totalTimeStr;
           document.getElementById('pvTimeElapsed').innerText = curTimeStr;
           document.getElementById('pvTimeTotal').innerText = totalTimeStr;
+
+          const accText = formatAccClient(accBaseTimestamp);
+          const w2TimeEl = document.getElementById('pvWidget2Time');
+          if (w2TimeEl) w2TimeEl.innerText = accText;
+          const sAccEl = document.getElementById('pvSingleAccRow');
+          if (sAccEl) sAccEl.innerText = accText;
 
           const pct = Math.min(100, Math.max(0, (elapsed / (duration || 1)) * 100));
           document.getElementById('pvProgressFill').style.width = pct + '%';
@@ -2542,6 +3072,7 @@ app.get('/', (req, res) => {
 
         window.onload = () => {
           renderPresetOptions();
+          renderRecentTracks();
           updateLivePreview();
         };
       </script>

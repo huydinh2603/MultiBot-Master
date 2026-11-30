@@ -72,6 +72,7 @@ const defaultRpcConfig = {
   syncedLyrics: '',
   realtimeLyrics: true,
   loopPlayback: true,
+  lyricOffsetSec: 0.35,
   largeImage: 'spotify:ab67616d0000b2734199ac448b383a22482bd097',
   largeText: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
   smallImage: '',
@@ -629,15 +630,92 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
   return [w1, w2];
 }
 
-function applyRPC(client) {
-  if (!client || !client.user) return;
+const DISCORD_RL_WINDOW_MS = 20500;
+const recentRpcBroadcasts = [];
+let nextRpcSyncTimer = null;
+let lastBroadcastSignature = '';
+let lastBroadcastAt = 0;
+let lastSentLyricText = '';
+let scheduledSyncAt = 0;
+
+function pruneRpcWindow(now = Date.now()) {
+  while (recentRpcBroadcasts.length > 0 && now - recentRpcBroadcasts[0] >= DISCORD_RL_WINDOW_MS) {
+    recentRpcBroadcasts.shift();
+  }
+}
+
+function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
+  const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
+  const idleFallbackMs = isTextTimerLayout ? 8000 : 45000;
+
+  if (rpcConfig.realtimeLyrics === false || !parsedLyrics || parsedLyrics.length === 0) {
+    return idleFallbackMs;
+  }
+
+  const shiftedElapsed = (songElapsed + syncOffsetSec) % duration;
+  const normalizedElapsed = shiftedElapsed < 0 ? shiftedElapsed + duration : shiftedElapsed;
+  let nextLine = null;
+  for (let i = 0; i < parsedLyrics.length; i++) {
+    if (parsedLyrics[i].time > normalizedElapsed + 0.03) {
+      nextLine = parsedLyrics[i];
+      break;
+    }
+  }
+
+  let deltaSec;
+  if (nextLine) {
+    deltaSec = nextLine.time - normalizedElapsed;
+  } else if (rpcConfig.loopPlayback !== false) {
+    deltaSec = (duration - normalizedElapsed) + (parsedLyrics[0]?.time || 0);
+  } else {
+    return idleFallbackMs;
+  }
+
+  let delayMs = Math.max(60, Math.round(deltaSec * 1000));
+  if (isTextTimerLayout && delayMs > 8000) delayMs = 8000;
+  return delayMs;
+}
+
+function scheduleNextRpcSync(overrideDelayMs = null) {
+  if (nextRpcSyncTimer) {
+    clearTimeout(nextRpcSyncTimer);
+    nextRpcSyncTimer = null;
+  }
+  if (!currentClient || !currentClient.user || !botStatus.isLoggedIn) {
+    scheduledSyncAt = 0;
+    return;
+  }
+
+  const { duration, songElapsed } = syncPlaybackWindow();
+  const syncOffsetSec = Number(rpcConfig.lyricOffsetSec ?? 0.35) || 0;
+  const layout = rpcConfig.profileLayout || 'dual_2w3';
+  const delayMs = overrideDelayMs !== null
+    ? Math.max(60, Math.round(overrideDelayMs))
+    : getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout);
+
+  scheduledSyncAt = Date.now() + delayMs;
+  nextRpcSyncTimer = setTimeout(() => {
+    nextRpcSyncTimer = null;
+    if (currentClient && currentClient.user && botStatus.isLoggedIn) {
+      applyRPC(currentClient, { reason: 'lrc_schedule' });
+    }
+  }, delayMs).unref();
+}
+
+function applyRPC(client, { force = false, reason = 'manual' } = {}) {
+  if (!client || !client.user) return false;
   try {
+    const now = Date.now();
     if (client.presence) {
       client.presence.userId = client.user.id;
     }
 
-    const { duration, songElapsed } = syncPlaybackWindow();
-    const activeLine = getCurrentLyricLine(songElapsed);
+    const { duration, songElapsed } = syncPlaybackWindow(now);
+    const syncOffsetSec = Number(rpcConfig.lyricOffsetSec ?? 0.35) || 0;
+    const lyricCursor = duration > 0
+      ? (((songElapsed + syncOffsetSec) % duration) + duration) % duration
+      : songElapsed + syncOffsetSec;
+    const activeLine = getCurrentLyricLine(lyricCursor);
     const songTitle = rpcConfig.name || 'Ex Nihilo';
     const platformTitle = (rpcConfig.platformName && rpcConfig.platformName.trim()) || 'Spotify';
     const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
@@ -645,6 +723,31 @@ function applyRPC(client) {
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
     const lyricText = resolveLyricText(activeLine, rawArtist);
     const layout = rpcConfig.profileLayout || 'dual_2w3';
+
+    const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
+    const signature = isTextTimerLayout
+      ? `${layout}|${songTitle}|${lyricText}|${accTime}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}`
+      : `${layout}|${songTitle}|${lyricText}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.widget2Image || ''}`;
+
+    const keepaliveDue = (now - lastBroadcastAt) >= 45000;
+    if (!force && signature === lastBroadcastSignature && !keepaliveDue) {
+      scheduleNextRpcSync();
+      return false;
+    }
+
+    // Cua so truot Discord Gateway OP 3 (toi da 5 lan / 20.5s; nhuong 1 slot cho thao tac thu cong khi auto)
+    pruneRpcWindow(now);
+    const maxSlots = force ? 5 : 4;
+    if (recentRpcBroadcasts.length >= maxSlots) {
+      const waitMs = (recentRpcBroadcasts[0] + DISCORD_RL_WINDOW_MS + 60) - now;
+      scheduleNextRpcSync(Math.max(120, waitMs));
+      return false;
+    }
+
+    recentRpcBroadcasts.push(now);
+    lastBroadcastAt = now;
+    lastBroadcastSignature = signature;
+    lastSentLyricText = lyricText;
 
     if (layout === 'dual_2w2' && rpcConfig.spotifyTrackId && rpcConfig.spotifyTrackId.trim()) {
       const [w1, w2] = buildDual2w2Activities(client, {
@@ -655,7 +758,8 @@ function applyRPC(client) {
         duration
       });
       client.user.setPresence({ activities: [w1, w2], afk: false });
-      return;
+      scheduleNextRpcSync();
+      return true;
     }
 
     if (layout === 'dual_2w3') {
@@ -668,7 +772,8 @@ function applyRPC(client) {
         duration
       });
       client.user.setPresence({ activities: [w1, w2], afk: false });
-      return;
+      scheduleNextRpcSync();
+      return true;
     }
 
     const useSpotifyCard = (rpcConfig.rpcMode === 'spotify' || layout === 'spotify_clean') &&
@@ -689,7 +794,8 @@ function applyRPC(client) {
       });
 
       client.user.setPresence({ activities: [spotifyClean], afk: false });
-      return;
+      scheduleNextRpcSync();
+      return true;
     }
 
     // single_4line: 1 the tach 4 dong + bo dem xanh native
@@ -712,23 +818,14 @@ function applyRPC(client) {
     }
 
     client.user.setPresence({ activities: [singleCard], afk: false });
+    scheduleNextRpcSync();
+    return true;
   } catch (error) {
     botStatus.lastError = error.message;
     addLog(`[Lỗi Rich Presence]: ${error.message}`);
+    return false;
   }
 }
-
-// Bộ giám sát thời gian thực: Cập nhật Lyric & Số giờ tích lũy mỗi 5s (giữ nguyên mốc trackStart để thanh trượt xanh Spotify không bị giật)
-let lastBroadcastTime = 0;
-
-setInterval(() => {
-  if (!currentClient || !currentClient.user || !botStatus.isLoggedIn) return;
-  const now = Date.now();
-  if (now - lastBroadcastTime < 5000) return; // Bảo vệ Discord Gateway rate limit (tối đa 5 lần / 20s)
-  lastBroadcastTime = now;
-
-  applyRPC(currentClient);
-}, 2500).unref();
 
 async function connectWithToken(token) {
   const cleanToken = (token || '').trim().replace(/^["']|["']$/g, '');
@@ -799,7 +896,7 @@ async function connectWithToken(token) {
       client.presence.status = client.settings.status;
     }
     addLog(`[Discord] Đã kết nối thành công tới tài khoản: ${client.user.tag} (Trạng thái: ${client.presence?.status || 'online'})`);
-    applyRPC(client);
+    applyRPC(client, { force: true, reason: 'ready' });
   });
 
   client.on('invalidated', () => {
@@ -964,7 +1061,7 @@ function applyResolvedTrack(updates, logLabel = 'Track') {
   saveRpcConfig(updates);
   addLog(`[${logLabel}] Đã chuyển sang "${updates.name}" (${updates.details || ''}) | Spotify ID: ${updates.spotifyTrackId || 'N/A'} | Lời: ${parsedLyrics.length} dòng`);
   if (currentClient && currentClient.user) {
-    applyRPC(currentClient);
+    applyRPC(currentClient, { force: true, reason: logLabel });
   }
 }
 
@@ -1140,7 +1237,7 @@ app.post('/api/quick-layout', (req, res) => {
 
   saveRpcConfig(updates);
   addLog(`[Layout] Chuyển kiểu hiển thị -> ${rpcConfig.profileLayout}`);
-  if (currentClient && currentClient.user) applyRPC(currentClient);
+  if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'quick_layout' });
 
   return res.json({ success: true, rpcConfig });
 });
@@ -1208,9 +1305,9 @@ app.post('/api/lyrics/seek', (req, res) => {
 
   playbackStartTime = Date.now() - Math.round(seekTime * 1000);
   if (currentClient && currentClient.user) {
-    applyRPC(currentClient);
+    applyRPC(currentClient, { force: true, reason: 'seek' });
   }
-  return res.json({ success: true, seekTime, playbackStartTime });
+  return res.json({ success: true, seekTime, playbackStartTime, serverNow: Date.now() });
 });
 
 // API tìm kiếm lời bài hát tự động theo tên bài & ca sĩ
@@ -1231,25 +1328,35 @@ app.post('/api/lyrics/search', async (req, res) => {
 
 // API cập nhật lời bài hát và thời lượng trực tiếp
 app.post('/api/lyrics/update', (req, res) => {
-  const { syncedLyrics, duration, realtimeLyrics, loopPlayback } = req.body;
+  const { syncedLyrics, duration, realtimeLyrics, loopPlayback, lyricOffsetSec } = req.body;
   const updates = {};
   if (syncedLyrics !== undefined) updates.syncedLyrics = syncedLyrics;
   if (duration !== undefined) updates.duration = parseInt(duration, 10) || 0;
   if (realtimeLyrics !== undefined) updates.realtimeLyrics = realtimeLyrics === true || realtimeLyrics === 'true';
   if (loopPlayback !== undefined) updates.loopPlayback = loopPlayback === true || loopPlayback === 'true';
+  if (lyricOffsetSec !== undefined && !isNaN(parseFloat(lyricOffsetSec))) {
+    updates.lyricOffsetSec = Math.max(-10, Math.min(10, Math.round(parseFloat(lyricOffsetSec) * 100) / 100));
+  }
 
   saveRpcConfig(updates);
   if (currentClient && currentClient.user) {
-    applyRPC(currentClient);
+    applyRPC(currentClient, { force: true, reason: 'lyrics_update' });
   }
-  return res.json({ success: true, message: 'Đã cập nhật Lời & Thời lượng thành công!', linesCount: parsedLyrics.length });
+  return res.json({
+    success: true,
+    message: 'Đã cập nhật Lời & Đồng bộ!',
+    linesCount: parsedLyrics.length,
+    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35)
+  });
 });
 
 // API lấy trạng thái tiến trình và lời bài hát thời gian thực (Live Timeline & Lyrics)
 app.get('/api/lyrics/live', (req, res) => {
-  const { duration, songElapsed } = syncPlaybackWindow();
+  const now = Date.now();
+  const { duration, songElapsed } = syncPlaybackWindow(now);
   const currentLine = getCurrentLyricLine(songElapsed);
   res.json({
+    serverNow: now,
     rpcMode: rpcConfig.rpcMode || 'custom',
     profileLayout: rpcConfig.profileLayout || 'dual_2w3',
     widget2Image: rpcConfig.widget2Image || '',
@@ -1262,6 +1369,10 @@ app.get('/api/lyrics/live', (req, res) => {
     playbackStartTime,
     startTimestamp: rpcConfig.startTimestamp,
     accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
+    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
+    lastSentLyric: lastSentLyricText,
+    lastBroadcastAt,
+    nextSyncInMs: scheduledSyncAt > now ? scheduledSyncAt - now : 0,
     realtimeLyrics: rpcConfig.realtimeLyrics !== false,
     loopPlayback: rpcConfig.loopPlayback !== false,
     currentLine,
@@ -1345,7 +1456,7 @@ app.post('/api/update-config', async (req, res) => {
   addLog(`[Cấu hình] Đã cập nhật Widget (${updates.profileLayout}): "${updates.name}"`);
 
   if (currentClient && currentClient.user) {
-    applyRPC(currentClient);
+    applyRPC(currentClient, { force: true, reason: 'update_config' });
     return res.json({ success: true, message: 'Đã cập nhật Widget lên Discord ngay lập tức!', rpcConfig });
   } else {
     return res.json({ success: true, message: 'Đã lưu cấu hình (Đang chờ tài khoản kết nối).', rpcConfig });
@@ -2035,11 +2146,14 @@ app.get('/', (req, res) => {
               <input type="range" id="timelineScrubber" min="0" max="${rpcConfig.duration || 370}" value="0" step="1" class="timeline-slider" />
             </div>
 
-            <!-- Các nút điều khiển tua & tìm kiếm -->
+            <!-- Các nút điều khiển tua & đồng bộ lyric -->
             <div class="player-controls">
               <button type="button" class="btn-ctrl" id="btnRewind10" title="Tua lùi 10 giây">⏪ -10s</button>
               <button type="button" class="btn-ctrl btn-replay" id="btnRestartSong" title="Phát lại bài hát từ đầu">🔄 Về 0:00</button>
               <button type="button" class="btn-ctrl" id="btnForward10" title="Tua tiến 10 giây">⏩ +10s</button>
+              <button type="button" class="btn-ctrl" id="btnOffsetMinus" title="Phát lời lên Discord chậm lại 0.5 giây">⏱️ Lời -0.5s</button>
+              <span id="lyricOffsetBadge" class="badge-mini" style="font-family:monospace;">Bù trễ Discord: +${Number(rpcConfig.lyricOffsetSec ?? 0.35)}s</span>
+              <button type="button" class="btn-ctrl" id="btnOffsetPlus" title="Phát lời lên Discord sớm hơn 0.5 giây">⏱️ Lời +0.5s</button>
               <button type="button" class="btn-ctrl" id="btnFetchLyrics" title="Tự động tìm kiếm lời bài hát trên LRCLIB">🔍 Tự Tìm Lời LRCLIB</button>
               <button type="button" class="btn-ctrl" id="btnToggleLrcEditor" title="Mở khung chỉnh sửa hoặc dán file lời bài hát">✏️ Sửa / Dán Lời (LRC)</button>
             </div>
@@ -3123,10 +3237,57 @@ app.get('/', (req, res) => {
         document.getElementById('taSyncedLyrics').value = initialLyrics;
         renderLyricsBox();
 
+        let lyricOffsetClient = Number(${Number(rpcConfig.lyricOffsetSec ?? 0.35)});
+
+        async function syncFromServerLive() {
+          try {
+            const t0 = Date.now();
+            const res = await fetch('/api/lyrics/live');
+            if (!res.ok) return;
+            const live = await res.json();
+            const rtt = Date.now() - t0;
+            if (typeof live.elapsed === 'number') {
+              startTimestampClient = Date.now() - Math.round((live.elapsed + rtt / 2000) * 1000);
+            }
+            if (live.duration) {
+              currentDuration = parseInt(live.duration, 10) || currentDuration;
+              document.getElementById('timelineScrubber').max = currentDuration;
+            }
+            if (typeof live.lyricOffsetSec === 'number') {
+              lyricOffsetClient = live.lyricOffsetSec;
+              const badge = document.getElementById('lyricOffsetBadge');
+              if (badge) badge.innerText = 'Bù trễ Discord: ' + (lyricOffsetClient >= 0 ? '+' : '') + lyricOffsetClient.toFixed(2) + 's';
+            }
+          } catch (e) {}
+        }
+
+        async function adjustLyricOffset(delta) {
+          const next = Math.max(-10, Math.min(10, Math.round((lyricOffsetClient + delta) * 100) / 100));
+          lyricOffsetClient = next;
+          const badge = document.getElementById('lyricOffsetBadge');
+          if (badge) badge.innerText = 'Bù trễ Discord: ' + (next >= 0 ? '+' : '') + next.toFixed(2) + 's';
+          try {
+            const res = await fetch('/api/lyrics/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ lyricOffsetSec: next })
+            });
+            const json = await res.json();
+            if (json.success) {
+              showToast('⚡ Bù trễ Discord: ' + (next >= 0 ? '+' : '') + next.toFixed(2) + 's');
+            }
+          } catch (e) {}
+        }
+
+        document.getElementById('btnOffsetMinus').onclick = () => adjustLyricOffset(-0.5);
+        document.getElementById('btnOffsetPlus').onclick = () => adjustLyricOffset(0.5);
+        setInterval(syncFromServerLive, 10000);
+
         window.onload = () => {
           renderPresetOptions();
           renderRecentTracks();
           updateLivePreview();
+          syncFromServerLive();
         };
       </script>
     </body>

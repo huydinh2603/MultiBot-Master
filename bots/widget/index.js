@@ -196,7 +196,7 @@ function getCurrentLyricLine(songElapsedSec = null) {
       break;
     }
   }
-  return active || parsedLyrics[0];
+  return active;
 }
 
 let parsedLyrics = [];
@@ -216,7 +216,11 @@ async function syncConfigFromCloud() {
     if (res.ok) {
       const json = await res.json();
       if (json && json.data && json.data.name) {
+        const localLyrics = rpcConfig.syncedLyrics;
         rpcConfig = { ...defaultRpcConfig, ...json.data };
+        if (!rpcConfig.syncedLyrics && localLyrics) {
+          rpcConfig.syncedLyrics = localLyrics;
+        }
         parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
         try {
           fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
@@ -344,8 +348,9 @@ function applyRPC(client) {
     let rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim() : '';
     let displayDetails = progressBar;
     if (rawArtist) {
-      if (rawArtist.length <= 16) {
-        displayDetails = `${rawArtist} • ${progressBar}`;
+      const cleanArtist = rawArtist.split('•')[0].trim();
+      if (cleanArtist.length <= 18) {
+        displayDetails = `${cleanArtist} • ${progressBar}`;
       } else {
         displayDetails = progressBar;
       }
@@ -358,7 +363,7 @@ function applyRPC(client) {
     if (rpcConfig.realtimeLyrics !== false && activeLine && activeLine.text) {
       displayState = `🎤 ${activeLine.text}`;
     } else {
-      displayState = rpcConfig.state && rpcConfig.state.trim() ? rpcConfig.state.trim() : (rawArtist || 'YouTube Music');
+      displayState = rpcConfig.state && rpcConfig.state.trim() ? rpcConfig.state.trim() : '🎵 [Nhạc dạo...]';
     }
     if (displayState) {
       rpc.setState(displayState.substring(0, 128));
@@ -408,16 +413,16 @@ function applyRPC(client) {
   }
 }
 
-// Bộ giám sát thời gian thực (Lựa chọn B): Cập nhật tiến trình & Lời bài hát mượt mà
-let lastBroadcastKey = null;
+// Bộ giám sát thời gian thực: Cập nhật tiến trình & Lời bài hát mượt mà mỗi 5s
 let lastBroadcastTime = 0;
 
 setInterval(() => {
   if (!currentClient || !currentClient.user || !botStatus.isLoggedIn) return;
   const now = Date.now();
-  if (now - lastBroadcastTime < 4500) return; // Bảo vệ Discord rate limit
+  if (now - lastBroadcastTime < 5000) return; // Bảo vệ Discord Gateway rate limit (tối đa 5 lần / 20s)
+  lastBroadcastTime = now;
 
-  const duration = rpcConfig.duration || 240;
+  const duration = rpcConfig.duration || 191;
   let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
 
   // Nếu bài hát phát hết thời lượng -> Loop lại lượt phát mới
@@ -428,17 +433,7 @@ setInterval(() => {
     }
   }
 
-  // Tạo khóa nhận diện để cập nhật tiến trình và lời bài hát
-  const activeLine = getCurrentLyricLine(songElapsed);
-  const curLyric = activeLine ? activeLine.text : '';
-  const curBarIndex = Math.round((Math.min(1, songElapsed / (duration || 1))) * 9);
-  const broadcastKey = `${curBarIndex}|${curLyric}`;
-
-  if (broadcastKey !== lastBroadcastKey) {
-    lastBroadcastKey = broadcastKey;
-    lastBroadcastTime = now;
-    applyRPC(currentClient);
-  }
+  applyRPC(currentClient);
 }, 3000).unref();
 
 async function connectWithToken(token) {

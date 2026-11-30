@@ -6,10 +6,13 @@ const fs = require('fs');
 const path = require('path');
 const { resolveSpotifyMetadata, enrichSpotifyTrackById, extractSpotifyTrackId, extractCandidates, cleanTitleNoise, cleanArtistNoise } = require('./spotify-resolver');
 
-// Giu nguyen status_display_type (0=Name, 1=State, 2=Details) qua Discord Gateway OP 3
+// Giu nguyen status_display_type (0=Name, 1=State, 2=Details) va created_at qua Discord Gateway OP 3
 ClientPresence.prototype.set = function (presence) {
   const displayTypes = (presence?.activities || []).map(a =>
     a && typeof a.status_display_type === 'number' ? a.status_display_type : undefined
+  );
+  const createdAts = (presence?.activities || []).map(a =>
+    a && typeof a.createdTimestamp === 'number' ? a.createdTimestamp : undefined
   );
   const packet = this._parse(presence);
   this._patch(packet);
@@ -17,6 +20,9 @@ ClientPresence.prototype.set = function (presence) {
     const json = a.toJSON();
     if (typeof displayTypes[idx] === 'number') {
       json.status_display_type = displayTypes[idx];
+    }
+    if (typeof createdAts[idx] === 'number') {
+      json.created_at = createdAts[idx];
     }
     return json;
   });
@@ -569,16 +575,17 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
   if (coverImg) {
     try {
       w1.setAssetsLargeImage(coverImg);
-      const tooltip = albumPart && albumPart !== songTitle ? `${rawArtist} • ${albumPart}` : rawArtist;
+      const tooltip = rawArtist || albumPart || '';
       if (tooltip) w1.setAssetsLargeText(tooltip.substring(0, 128));
     } catch (e) {}
   }
   w1.status_display_type = 2;
+  w1.createdTimestamp = Date.now();
 
-  // Widget 2 (App ID doc lap voi Widget 1 de Discord khong gop/de mat Widget 1): CHI ten bai, anh nen, thoi gian
+  // Widget 2: Dung type WATCHING (3) + createdTimestamp cu hon de Discord luon xep Widget 1 (LISTENING) NAM BEN TREN
   const w2 = new RichPresence(client)
     .setApplicationId(w2AppId)
-    .setType('PLAYING')
+    .setType('WATCHING')
     .setName(String(songTitle || 'Music').substring(0, 128))
     .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
 
@@ -587,6 +594,7 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
   }
   w2.status_display_type = 2;
+  w2.createdTimestamp = rpcConfig.startTimestamp || 1794022288011;
 
   return [w1, w2];
 }
@@ -603,10 +611,11 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
     stateText: songTitle,
     duration
   });
+  w1.createdTimestamp = Date.now();
 
   const w2 = new RichPresence(client)
     .setApplicationId(appId)
-    .setType('PLAYING')
+    .setType('WATCHING')
     .setName(String(songTitle || 'Music').substring(0, 128))
     .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
 
@@ -615,6 +624,7 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
     try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
   }
   w2.status_display_type = 2;
+  w2.createdTimestamp = rpcConfig.startTimestamp || 1794022288011;
 
   return [w1, w2];
 }

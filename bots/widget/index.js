@@ -48,6 +48,7 @@ app.use((req, res, next) => {
 
 // Cấu hình Widget & Bộ đồng bộ Cloud vĩnh viễn (chống reset về Lamia khi restart)
 const CONFIG_FILE = path.join(__dirname, 'widget-config.json');
+const PRESETS_FILE = path.join(__dirname, 'widget-presets.json');
 const CLOUD_SYNC_URL = 'https://api.restful-api.dev/objects/ff808181a09d98f701a1b40f1cfd58cc';
 
 const defaultRpcConfig = {
@@ -84,6 +85,102 @@ const defaultRpcConfig = {
   previewImage: 'https://i.scdn.co/image/ab67616d0000b2734199ac448b383a22482bd097',
   recentTracks: []
 };
+
+function normalizePresetObject(raw = {}) {
+  const layout = raw.profileLayout || 'dual_2w3';
+  const rawArtistIds = Array.isArray(raw.spotifyArtistIds)
+    ? raw.spotifyArtistIds
+    : String(raw.spotifyArtistIds || '').split(',').map(s => s.trim()).filter(Boolean);
+  const rawOffset = raw.lyricOffsetSec !== undefined ? parseFloat(raw.lyricOffsetSec) : 0.35;
+  return {
+    applicationId: raw.applicationId || defaultRpcConfig.applicationId,
+    widget2ApplicationId: raw.widget2ApplicationId || defaultRpcConfig.widget2ApplicationId,
+    rpcMode: raw.rpcMode || (layout === 'spotify_clean' ? 'spotify' : 'custom'),
+    profileLayout: layout,
+    platformName: raw.platformName !== undefined ? String(raw.platformName) : 'Spotify',
+    widget2Image: raw.widget2Image !== undefined ? String(raw.widget2Image).trim() : '',
+    type: raw.type || 'LISTENING',
+    name: raw.name || '',
+    details: raw.details !== undefined ? String(raw.details) : '',
+    albumName: raw.albumName !== undefined ? String(raw.albumName) : '',
+    state: raw.state !== undefined ? String(raw.state) : '🎵 ♪ ♫ ♪',
+    showTimestamp: raw.showTimestamp !== false && raw.showTimestamp !== 'false',
+    spotifyTrackId: raw.spotifyTrackId !== undefined ? String(raw.spotifyTrackId).trim() : '',
+    spotifyAlbumId: raw.spotifyAlbumId !== undefined ? String(raw.spotifyAlbumId).trim() : '',
+    spotifyArtistIds: rawArtistIds,
+    spotifyImage: raw.spotifyImage !== undefined ? String(raw.spotifyImage).trim() : '',
+    largeImage: raw.largeImage !== undefined ? String(raw.largeImage).trim() : '',
+    largeText: raw.largeText !== undefined ? String(raw.largeText) : '',
+    smallImage: raw.smallImage !== undefined ? String(raw.smallImage) : '',
+    smallText: raw.smallText !== undefined ? String(raw.smallText) : '',
+    previewImage: raw.previewImage !== undefined ? String(raw.previewImage).trim() : '',
+    button1Label: raw.button1Label !== undefined ? String(raw.button1Label) : '',
+    button1Url: raw.button1Url !== undefined ? String(raw.button1Url) : '',
+    button2Label: raw.button2Label !== undefined ? String(raw.button2Label) : '',
+    button2Url: raw.button2Url !== undefined ? String(raw.button2Url) : '',
+    duration: parseInt(raw.duration, 10) || 217,
+    syncedLyrics: raw.syncedLyrics !== undefined ? String(raw.syncedLyrics) : '',
+    realtimeLyrics: raw.realtimeLyrics !== false && raw.realtimeLyrics !== 'false',
+    loopPlayback: raw.loopPlayback !== false && raw.loopPlayback !== 'false',
+    lyricOffsetSec: !isNaN(rawOffset) ? Math.max(-10, Math.min(10, Math.round(rawOffset * 100) / 100)) : 0.35
+  };
+}
+
+function getDefaultPresetsMap() {
+  return {
+    'Ex Nihilo (Mặc định)': normalizePresetObject(defaultRpcConfig),
+    'Lamia (Mặc định)': normalizePresetObject({
+      rpcMode: 'custom',
+      profileLayout: 'dual_2w3',
+      platformName: 'Spotify',
+      name: 'Lamia_X_3.14',
+      type: 'PLAYING',
+      details: 'Lamia - Lost Lullaby',
+      albumName: 'Lost Lullaby',
+      state: 'Vanguard Sound Studio',
+      largeImage: 'spotify:ab67616d0000b2734199ac448b383a22482bd097',
+      largeText: 'Lamia - Lost Lullaby',
+      button1Label: 'Play ?',
+      button1Url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1',
+      duration: 215,
+      realtimeLyrics: false,
+      loopPlayback: true
+    })
+  };
+}
+
+function loadServerPresets() {
+  const defaults = getDefaultPresetsMap();
+  try {
+    if (fs.existsSync(PRESETS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PRESETS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const out = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k && v && typeof v === 'object') out[k] = normalizePresetObject(v);
+        }
+        if (Object.keys(out).length > 0) return out;
+      }
+    }
+  } catch (e) {}
+  return defaults;
+}
+
+function saveServerPresets(map) {
+  const clean = {};
+  if (map && typeof map === 'object') {
+    for (const [k, v] of Object.entries(map)) {
+      const name = String(k || '').trim();
+      if (name && v && typeof v === 'object') {
+        clean[name] = normalizePresetObject(v);
+      }
+    }
+  }
+  try {
+    fs.writeFileSync(PRESETS_FILE, JSON.stringify(clean, null, 2));
+  } catch (e) {}
+  return clean;
+}
 
 // Phân giải lời bài hát định dạng LRC sang mảng timestamp [{ time: giây, text: string }]
 function parseLrc(lrcText) {
@@ -480,30 +577,56 @@ async function syncDiscordClockOffset() {
 }
 setInterval(syncDiscordClockOffset, 10 * 60 * 1000).unref();
 
-function notifyDashboardClients(event = 'sync') {
-  if (sseClients.size === 0) return;
-  const now = Date.now();
+function buildLiveSyncPayload(event = 'sync', now = Date.now(), includeFullLyrics = false) {
   const { duration, songElapsed } = syncPlaybackWindow(now);
-  const data = JSON.stringify({
+  const currentLine = getCurrentLyricLine(songElapsed);
+  return {
     event,
     serverNow: now,
+    rpcMode: rpcConfig.rpcMode || 'custom',
+    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
+    platformName: rpcConfig.platformName || 'Spotify',
+    type: rpcConfig.type || 'LISTENING',
     name: rpcConfig.name,
-    details: rpcConfig.details,
+    details: rpcConfig.details || '',
+    albumName: rpcConfig.albumName || '',
+    state: rpcConfig.state || '',
+    spotifyTrackId: rpcConfig.spotifyTrackId || '',
+    spotifyAlbumId: rpcConfig.spotifyAlbumId || '',
+    spotifyArtistIds: rpcConfig.spotifyArtistIds || [],
+    previewImage: rpcConfig.previewImage || '',
+    largeImage: rpcConfig.largeImage || '',
+    largeText: rpcConfig.largeText || '',
+    spotifyImage: rpcConfig.spotifyImage || '',
+    widget2Image: rpcConfig.widget2Image || '',
+    button1Label: rpcConfig.button1Label || '',
+    button1Url: rpcConfig.button1Url || '',
+    button2Label: rpcConfig.button2Label || '',
+    button2Url: rpcConfig.button2Url || '',
+    syncedLyrics: rpcConfig.syncedLyrics || '',
     duration,
     elapsed: songElapsed,
     playbackPaused,
     lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
-    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
-    spotifyTrackId: rpcConfig.spotifyTrackId || '',
-    previewImage: rpcConfig.previewImage || '',
-    largeImage: rpcConfig.largeImage || '',
-    spotifyImage: rpcConfig.spotifyImage || '',
-    widget2Image: rpcConfig.widget2Image || '',
-    syncedLyrics: rpcConfig.syncedLyrics || '',
+    clockOffsetMs: discordServerClockOffsetMs,
+    playbackStartTime,
+    startTimestamp: rpcConfig.startTimestamp,
+    accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
+    lastSentLyric: lastSentLyricText,
+    lastBroadcastAt,
+    nextSyncInMs: scheduledSyncAt > now ? scheduledSyncAt - now : 0,
+    realtimeLyrics: rpcConfig.realtimeLyrics !== false,
+    loopPlayback: rpcConfig.loopPlayback !== false,
     recentTracks: rpcConfig.recentTracks || [],
     pcSyncConnected: (now - lastPcSyncAt) < 12000,
-    pcSyncSource: lastPcSyncSource
-  });
+    pcSyncSource: lastPcSyncSource,
+    ...(includeFullLyrics ? { currentLine, parsedLyrics } : {})
+  };
+}
+
+function notifyDashboardClients(event = 'sync') {
+  if (sseClients.size === 0) return;
+  const data = JSON.stringify(buildLiveSyncPayload(event, Date.now(), false));
   for (const res of sseClients) {
     try {
       res.write(`data: ${data}\n\n`);
@@ -1263,27 +1386,32 @@ app.post('/api/quick-switch', async (req, res) => {
       } catch (e) {}
     }
 
-    const activeLayout = rpcConfig.profileLayout || 'dual_2w3';
+    const activeLayout = trackData.profileLayout || rpcConfig.profileLayout || 'dual_2w3';
     const updates = {
-      rpcMode: activeLayout === 'spotify_clean' && trackData.spotifyTrackId ? 'spotify' : 'custom',
+      rpcMode: trackData.rpcMode || (activeLayout === 'spotify_clean' && trackData.spotifyTrackId ? 'spotify' : 'custom'),
       profileLayout: activeLayout,
-      type: 'LISTENING',
+      platformName: trackData.platformName !== undefined ? trackData.platformName : (rpcConfig.platformName || 'Spotify'),
+      widget2Image: trackData.widget2Image !== undefined ? String(trackData.widget2Image).trim() : (rpcConfig.widget2Image || ''),
+      type: trackData.type || 'LISTENING',
       name: trackData.name,
       details: trackData.details || '',
       albumName: trackData.albumName || '',
-      state: '🎵 ♪ ♫ ♪',
+      state: trackData.state || '🎵 ♪ ♫ ♪',
       spotifyTrackId: trackData.spotifyTrackId || '',
       spotifyAlbumId: trackData.spotifyAlbumId || '',
-      spotifyArtistIds: Array.isArray(trackData.spotifyArtistIds) ? trackData.spotifyArtistIds : [],
+      spotifyArtistIds: Array.isArray(trackData.spotifyArtistIds) ? trackData.spotifyArtistIds : String(trackData.spotifyArtistIds || '').split(',').map(s => s.trim()).filter(Boolean),
       spotifyImage: trackData.spotifyImage || '',
       largeImage: trackData.largeImage || trackData.spotifyImage || trackData.previewImage || '',
-      largeText: trackData.albumName || trackData.name,
+      largeText: trackData.largeText || trackData.albumName || trackData.name,
       previewImage: trackData.previewImage || '',
       duration: Number(trackData.duration) || 217,
       syncedLyrics: trackData.syncedLyrics || '',
-      realtimeLyrics: Boolean(trackData.syncedLyrics),
-      button1Label: trackData.button1Label || (trackData.spotifyTrackId ? 'Nghe trên Spotify' : ''),
-      button1Url: trackData.button1Url || (trackData.spotifyTrackId ? `https://open.spotify.com/track/${trackData.spotifyTrackId}` : ''),
+      realtimeLyrics: trackData.realtimeLyrics !== undefined ? (trackData.realtimeLyrics === true || trackData.realtimeLyrics === 'true') : Boolean(trackData.syncedLyrics),
+      loopPlayback: trackData.loopPlayback !== undefined ? (trackData.loopPlayback === true || trackData.loopPlayback === 'true') : (rpcConfig.loopPlayback !== false),
+      button1Label: trackData.button1Label !== undefined ? trackData.button1Label : (trackData.spotifyTrackId ? 'Nghe trên Spotify' : ''),
+      button1Url: trackData.button1Url !== undefined ? trackData.button1Url : (trackData.spotifyTrackId ? `https://open.spotify.com/track/${trackData.spotifyTrackId}` : ''),
+      button2Label: trackData.button2Label !== undefined ? trackData.button2Label : '',
+      button2Url: trackData.button2Url !== undefined ? trackData.button2Url : '',
       startTimestamp: rpcConfig.startTimestamp || 1794022288011
     };
 
@@ -1547,26 +1675,7 @@ app.get('/api/lyrics/stream', (req, res) => {
   sseClients.add(res);
   const now = Date.now();
   const { duration, songElapsed } = syncPlaybackWindow(now);
-  res.write(`data: ${JSON.stringify({
-    event: 'hello',
-    serverNow: now,
-    name: rpcConfig.name,
-    details: rpcConfig.details,
-    duration,
-    elapsed: songElapsed,
-    playbackPaused,
-    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
-    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
-    spotifyTrackId: rpcConfig.spotifyTrackId || '',
-    previewImage: rpcConfig.previewImage || '',
-    largeImage: rpcConfig.largeImage || '',
-    spotifyImage: rpcConfig.spotifyImage || '',
-    widget2Image: rpcConfig.widget2Image || '',
-    syncedLyrics: rpcConfig.syncedLyrics || '',
-    recentTracks: rpcConfig.recentTracks || [],
-    pcSyncConnected: (now - lastPcSyncAt) < 12000,
-    pcSyncSource: lastPcSyncSource
-  })}\n\n`);
+  res.write(`data: ${JSON.stringify(buildLiveSyncPayload('hello', now, false))}\n\n`);
 
   const hb = setInterval(() => {
     try { res.write(': ping\n\n'); } catch (e) {}
@@ -1621,36 +1730,83 @@ app.post('/api/lyrics/update', (req, res) => {
 
 // API lấy trạng thái tiến trình và lời bài hát thời gian thực (Live Timeline & Lyrics)
 app.get('/api/lyrics/live', (req, res) => {
-  const now = Date.now();
-  const { duration, songElapsed } = syncPlaybackWindow(now);
-  const currentLine = getCurrentLyricLine(songElapsed);
-  res.json({
-    serverNow: now,
-    rpcMode: rpcConfig.rpcMode || 'custom',
-    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
-    widget2Image: rpcConfig.widget2Image || '',
-    name: rpcConfig.name,
-    details: rpcConfig.details,
-    albumName: rpcConfig.albumName || '',
-    spotifyTrackId: rpcConfig.spotifyTrackId || '',
-    duration,
-    elapsed: songElapsed,
-    playbackPaused,
-    pcSyncConnected: (now - lastPcSyncAt) < 12000,
-    pcSyncSource: lastPcSyncSource,
-    playbackStartTime,
-    startTimestamp: rpcConfig.startTimestamp,
-    accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
-    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
-    clockOffsetMs: discordServerClockOffsetMs,
-    lastSentLyric: lastSentLyricText,
-    lastBroadcastAt,
-    nextSyncInMs: scheduledSyncAt > now ? scheduledSyncAt - now : 0,
-    realtimeLyrics: rpcConfig.realtimeLyrics !== false,
-    loopPlayback: rpcConfig.loopPlayback !== false,
-    currentLine,
-    parsedLyrics
-  });
+  res.json(buildLiveSyncPayload('live', Date.now(), true));
+});
+
+// --- API QUAN LY PRESET VINH VIEN TREN SERVER (WIDGET-PRESETS.JSON) ---
+app.get('/api/presets', (req, res) => {
+  return res.json({ success: true, presets: loadServerPresets() });
+});
+
+app.post('/api/presets', (req, res) => {
+  try {
+    const body = req.body || {};
+    const current = loadServerPresets();
+    if (body.presets && typeof body.presets === 'object' && !Array.isArray(body.presets)) {
+      const merged = body.replaceAll ? {} : { ...current };
+      for (const [k, v] of Object.entries(body.presets)) {
+        const keyName = String(k || '').trim();
+        if (keyName && v && typeof v === 'object') {
+          merged[keyName] = normalizePresetObject(v);
+        }
+      }
+      const saved = saveServerPresets(merged);
+      addLog(`[Preset] Đã đồng bộ ${Object.keys(saved).length} Preset lên server`);
+      return res.json({ success: true, presets: saved });
+    }
+    const presetName = String(body.name || '').trim();
+    if (!presetName || !body.preset || typeof body.preset !== 'object') {
+      return res.status(400).json({ success: false, error: 'Thiếu tên hoặc dữ liệu Preset' });
+    }
+    const next = { ...current, [presetName]: normalizePresetObject(body.preset) };
+    const saved = saveServerPresets(next);
+    addLog(`[Preset] Đã lưu Preset "${presetName}"`);
+    return res.json({ success: true, name: presetName, presets: saved });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/presets/delete', (req, res) => {
+  try {
+    const presetName = String(req.body?.name || '').trim();
+    if (!presetName) return res.status(400).json({ success: false, error: 'Thiếu tên Preset cần xóa' });
+    if (presetName === 'Lamia (Mặc định)' || presetName === 'Ex Nihilo (Mặc định)') {
+      return res.status(400).json({ success: false, error: 'Không thể xóa Preset mặc định!' });
+    }
+    const next = loadServerPresets();
+    delete next[presetName];
+    const saved = saveServerPresets(next);
+    addLog(`[Preset] Đã xóa Preset "${presetName}"`);
+    return res.json({ success: true, presets: saved });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/presets/apply', (req, res) => {
+  try {
+    const body = req.body || {};
+    const presets = loadServerPresets();
+    const rawPreset = (body.preset && typeof body.preset === 'object')
+      ? body.preset
+      : (body.name && presets[body.name] ? presets[body.name] : null);
+    if (!rawPreset) {
+      return res.status(404).json({ success: false, error: 'Không tìm thấy dữ liệu Preset để nạp' });
+    }
+    const norm = normalizePresetObject(rawPreset);
+    if (!norm.name) {
+      return res.status(400).json({ success: false, error: 'Preset thiếu tên bài hát (name)' });
+    }
+    const updates = {
+      ...norm,
+      startTimestamp: rpcConfig.startTimestamp || 1794022288011
+    };
+    applyResolvedTrack(updates, body.name ? `Preset:${body.name}` : 'Preset');
+    return res.json({ success: true, message: `Đã nạp & áp dụng Preset "${body.name || updates.name}" lên Discord!`, rpcConfig, recentTracks: rpcConfig.recentTracks || [] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.post('/api/update-config', async (req, res) => {
@@ -1694,7 +1850,11 @@ app.post('/api/update-config', async (req, res) => {
     duration: req.body.duration !== undefined ? (parseInt(req.body.duration, 10) || 0) : rpcConfig.duration,
     syncedLyrics: req.body.syncedLyrics !== undefined ? req.body.syncedLyrics : rpcConfig.syncedLyrics,
     realtimeLyrics: req.body.realtimeLyrics !== undefined ? (req.body.realtimeLyrics === 'true' || req.body.realtimeLyrics === true) : rpcConfig.realtimeLyrics,
-    loopPlayback: req.body.loopPlayback !== undefined ? (req.body.loopPlayback === 'true' || req.body.loopPlayback === true) : rpcConfig.loopPlayback
+    loopPlayback: req.body.loopPlayback !== undefined ? (req.body.loopPlayback === 'true' || req.body.loopPlayback === true) : rpcConfig.loopPlayback,
+    lyricOffsetSec: req.body.lyricOffsetSec !== undefined && !isNaN(parseFloat(req.body.lyricOffsetSec))
+      ? Math.max(-10, Math.min(10, Math.round(parseFloat(req.body.lyricOffsetSec) * 100) / 100))
+      : rpcConfig.lyricOffsetSec,
+    previewImage: req.body.previewImage !== undefined ? String(req.body.previewImage).trim() : rpcConfig.previewImage
   };
 
   // Neu doi bai hat moi ma chua co Spotify ID -> tu dong tim Spotify ID & artwork chuan
@@ -2463,7 +2623,7 @@ app.get('/', (req, res) => {
         <div class="card" style="border: 1px solid #5865f2;">
           <h3 style="margin-top: 0; color: #5865f2;">📁 Bộ Quản Lý Preset (Lưu trữ vĩnh viễn không sợ mất)</h3>
           <p style="color: var(--text-muted); font-size: 13px;">
-            Mọi bài hát bạn lưu thành Preset sẽ được giữ lại vĩnh viễn trên trình duyệt của bạn và tự động tải lại mỗi khi mở trang.
+            Mọi cấu hình bài hát (Layout 2W-3/2W-2, ảnh riêng Widget 2, Lyric LRC, Timeline, Spotify ID) được lưu đồng bộ trên cả Server (<code>widget-presets.json</code>) lẫn trình duyệt. Bấm <b>Nạp Preset Này</b> sẽ áp dụng ngay lên Discord.
           </p>
 
           <label>Chọn Preset để nạp nhanh:</label>
@@ -2657,30 +2817,115 @@ app.get('/', (req, res) => {
       </div>
 
       <script>
-        const defaultPresetLamia = {
-          name: 'Lamia_X_3.14',
-          type: 'PLAYING',
-          details: '',
-          state: 'Vanguard Sound Studio',
-          largeImage: 'https://media.discordapp.net/attachments/1504440289606111353/1566607690615099573/b095a8c70de8503d649c594d7eaad1f5.png?ex=6ae9289b&is=6ae7d71b&hm=10c9e6964c551a16febd71cf8f5508c7b4ca33e9468dda3dd87e93aa53284221&=&format=webp&quality=lossless',
-          largeText: 'Lamia - Lost Lullaby',
-          button1Label: 'Play ?',
-          button1Url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1',
-          button2Label: '',
-          button2Url: ''
-        };
+        const serverPresetsSeed = ${JSON.stringify(loadServerPresets()).replace(/</g, '\\u003c')};
+        let presetsCache = null;
 
-        function getStoredPresets() {
-          try {
-            const raw = localStorage.getItem('discord_widget_presets');
-            if (raw) return JSON.parse(raw);
-          } catch (e) {}
-          return { 'Lamia (Mặc định)': defaultPresetLamia };
+        function normalizeClientPreset(raw) {
+          const d = raw || {};
+          const nextLayout = d.profileLayout || 'dual_2w3';
+          const rawArtists = Array.isArray(d.spotifyArtistIds)
+            ? d.spotifyArtistIds.join(', ')
+            : String(d.spotifyArtistIds || '');
+          const off = d.lyricOffsetSec !== undefined ? parseFloat(d.lyricOffsetSec) : 0.35;
+          return {
+            rpcMode: d.rpcMode || (nextLayout === 'spotify_clean' ? 'spotify' : 'custom'),
+            profileLayout: nextLayout,
+            platformName: d.platformName !== undefined ? d.platformName : 'Spotify',
+            widget2Image: d.widget2Image !== undefined ? String(d.widget2Image).trim() : '',
+            albumName: d.albumName || '',
+            spotifyTrackId: d.spotifyTrackId || '',
+            spotifyAlbumId: d.spotifyAlbumId || '',
+            spotifyArtistIds: rawArtists,
+            spotifyImage: d.spotifyImage || '',
+            name: d.name || '',
+            type: d.type || 'LISTENING',
+            details: d.details || '',
+            state: d.state !== undefined ? d.state : '🎵 ♪ ♫ ♪',
+            largeImage: d.largeImage || '',
+            largeText: d.largeText || '',
+            previewImage: d.previewImage || '',
+            button1Label: d.button1Label || '',
+            button1Url: d.button1Url || '',
+            button2Label: d.button2Label || '',
+            button2Url: d.button2Url || '',
+            duration: parseInt(d.duration, 10) || 217,
+            syncedLyrics: d.syncedLyrics !== undefined ? String(d.syncedLyrics) : '',
+            realtimeLyrics: d.realtimeLyrics !== false && d.realtimeLyrics !== 'false',
+            loopPlayback: d.loopPlayback !== false && d.loopPlayback !== 'false',
+            lyricOffsetSec: !isNaN(off) ? Math.max(-10, Math.min(10, Math.round(off * 100) / 100)) : 0.35
+          };
         }
 
-        function saveStoredPresets(presets) {
-          localStorage.setItem('discord_widget_presets', JSON.stringify(presets));
+        function getStoredPresets() {
+          if (presetsCache) return presetsCache;
+          let local = {};
+          try {
+            const raw = localStorage.getItem('discord_widget_presets');
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object') local = parsed;
+            }
+          } catch (e) {}
+          const merged = { ...serverPresetsSeed, ...local };
+          for (const k in merged) {
+            merged[k] = normalizeClientPreset(merged[k]);
+          }
+          presetsCache = merged;
+          return presetsCache;
+        }
+
+        function saveStoredPresets(presets, syncServer = true) {
+          const clean = {};
+          for (const k in (presets || {})) {
+            if (presets[k] && typeof presets[k] === 'object') {
+              clean[k] = normalizeClientPreset(presets[k]);
+            }
+          }
+          presetsCache = clean;
+          try {
+            localStorage.setItem('discord_widget_presets', JSON.stringify(clean));
+          } catch (e) {}
           renderPresetOptions();
+          if (syncServer) {
+            fetch('/api/presets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ presets: clean })
+            }).catch(() => {});
+          }
+        }
+
+        function collectCurrentFormConfig() {
+          const imgVal = document.getElementById('inpImage').value;
+          const spImgVal = document.getElementById('inpSpotifyImage').value;
+          const lrcText = document.getElementById('inpSyncedLyrics').value || document.getElementById('taSyncedLyrics').value || '';
+          return normalizeClientPreset({
+            rpcMode: document.getElementById('inpRpcMode').value,
+            profileLayout: document.getElementById('inpProfileLayout').value,
+            platformName: document.getElementById('inpPlatformName').value,
+            widget2Image: document.getElementById('inpWidget2Image').value,
+            albumName: document.getElementById('inpAlbumName').value,
+            spotifyTrackId: document.getElementById('inpSpotifyTrackId').value,
+            spotifyAlbumId: document.getElementById('inpSpotifyAlbumId').value,
+            spotifyArtistIds: document.getElementById('inpSpotifyArtistIds').value,
+            spotifyImage: spImgVal,
+            name: document.getElementById('inpName').value,
+            type: document.getElementById('inpType').value,
+            details: document.getElementById('inpDetails').value,
+            state: document.getElementById('inpState').value,
+            largeImage: imgVal,
+            largeText: document.getElementById('inpImageText').value,
+            previewImage: resolvePreviewImage(imgVal || spImgVal),
+            button1Label: document.getElementById('inpBtn1').value,
+            button1Url: document.getElementById('inpBtn1Url').value,
+            button2Label: document.getElementById('inpBtn2').value,
+            button2Url: document.getElementById('inpBtn2Url').value,
+            duration: document.getElementById('inpDuration').value,
+            syncedLyrics: lrcText,
+            realtimeLyrics: document.getElementById('inpRealtimeLyrics').checked,
+            loopPlayback: document.getElementById('inpLoopPlayback').checked,
+            lyricOffsetSec: typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35
+          });
         }
 
         function renderPresetOptions() {
@@ -2729,11 +2974,10 @@ app.get('/', (req, res) => {
           const nextLayout = data.profileLayout || 'dual_2w3';
           document.getElementById('inpRpcMode').value = data.rpcMode || (nextLayout === 'spotify_clean' ? 'spotify' : 'custom');
           document.getElementById('inpProfileLayout').value = nextLayout;
-          document.getElementById('inpPlatformName').value = data.platformName || 'Spotify';
-          if (data.widget2Image !== undefined) {
-            document.getElementById('inpWidget2Image').value = data.widget2Image || '';
-            document.getElementById('inpWidget2ImageQuick').value = data.widget2Image || '';
-          }
+          document.getElementById('inpPlatformName').value = data.platformName !== undefined ? data.platformName : 'Spotify';
+          const w2Img = data.widget2Image || '';
+          document.getElementById('inpWidget2Image').value = w2Img;
+          document.getElementById('inpWidget2ImageQuick').value = w2Img;
           document.getElementById('inpAlbumName').value = data.albumName || '';
           document.getElementById('inpSpotifyTrackId').value = data.spotifyTrackId || '';
           document.getElementById('inpSpotifyAlbumId').value = data.spotifyAlbumId || '';
@@ -2742,9 +2986,12 @@ app.get('/', (req, res) => {
           document.getElementById('inpName').value = data.name || '';
           document.getElementById('inpType').value = data.type || 'LISTENING';
           document.getElementById('inpDetails').value = data.details || '';
-          document.getElementById('inpState').value = data.state || '';
+          document.getElementById('inpState').value = data.state !== undefined ? data.state : '';
           document.getElementById('inpImage').value = data.largeImage || '';
-          document.getElementById('inpImageText').value = data.largeText || '';
+          const nextLargeText = data.largeText || '';
+          document.getElementById('inpImageText').value = nextLargeText;
+          const quickLt = document.getElementById('inpLargeTextQuick');
+          if (quickLt) quickLt.value = nextLargeText;
           document.getElementById('inpBtn1').value = data.button1Label || '';
           document.getElementById('inpBtn1Url').value = data.button1Url || '';
           document.getElementById('inpBtn2').value = data.button2Label || '';
@@ -2755,14 +3002,26 @@ app.get('/', (req, res) => {
             currentDuration = parseInt(data.duration, 10) || currentDuration;
             document.getElementById('timelineScrubber').max = currentDuration;
           }
+          const rtEnabled = data.realtimeLyrics !== false && data.realtimeLyrics !== 'false';
+          const loopEnabled = data.loopPlayback !== false && data.loopPlayback !== 'false';
+          document.getElementById('inpRealtimeLyrics').checked = rtEnabled;
+          document.getElementById('chkRealtimeLyrics').checked = rtEnabled;
+          document.getElementById('inpLoopPlayback').checked = loopEnabled;
+          document.getElementById('chkLoopPlayback').checked = loopEnabled;
+          if (typeof data.lyricOffsetSec === 'number' && !isNaN(data.lyricOffsetSec)) {
+            lyricOffsetClient = data.lyricOffsetSec;
+            const badge = document.getElementById('lyricOffsetBadge');
+            if (badge) badge.innerText = 'Bù trễ Discord: ' + (lyricOffsetClient >= 0 ? '+' : '') + lyricOffsetClient.toFixed(2) + 's';
+          }
           if (data.syncedLyrics !== undefined) {
-            document.getElementById('taSyncedLyrics').value = data.syncedLyrics || '';
-            document.getElementById('inpSyncedLyrics').value = data.syncedLyrics || '';
-            parsedLyricsClient = parseLrcClient(data.syncedLyrics || '');
+            const nextLrc = data.syncedLyrics || '';
+            document.getElementById('taSyncedLyrics').value = nextLrc;
+            document.getElementById('inpSyncedLyrics').value = nextLrc;
+            parsedLyricsClient = parseLrcClient(nextLrc);
             lastActiveLyricIdx = -1;
             renderLyricsBox();
           }
-          updateLivePreview(previewUrl);
+          updateLivePreview(previewUrl || data.previewImage);
           renderRecentTracks();
         }
 
@@ -3096,19 +3355,40 @@ app.get('/', (req, res) => {
           setTimeout(handleParseMusic, 150);
         });
 
-        // Nạp Preset
-        document.getElementById('btnLoadPreset').onclick = () => {
+        // Nạp Preset & Áp dụng ngay lên Discord
+        document.getElementById('btnLoadPreset').onclick = async () => {
           const select = document.getElementById('presetSelect');
+          const presetName = select.value;
           const presets = getStoredPresets();
-          if (presets[select.value]) {
-            fillFormWithPreset(presets[select.value]);
-            localStorage.setItem('discord_widget_active_preset', select.value);
-            showToast('✅ Đã nạp thông tin Preset: ' + select.value);
+          const chosen = presets[presetName];
+          if (!chosen) return;
+          fillFormWithPreset(chosen, chosen.previewImage);
+          localStorage.setItem('discord_widget_active_preset', presetName);
+          showToast('⏳ Đang nạp & áp dụng Preset "' + presetName + '" lên Discord...');
+          try {
+            const res = await fetch('/api/presets/apply', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: presetName, preset: chosen })
+            });
+            const json = await res.json();
+            if (json.success && json.rpcConfig) {
+              if (Array.isArray(json.recentTracks)) recentTracksClient = json.recentTracks;
+              startTimestampClient = Date.now();
+              playbackPausedClient = false;
+              pausedElapsedClient = 0;
+              fillFormWithPreset(json.rpcConfig, json.rpcConfig.previewImage);
+              showToast('⚡ ' + (json.message || ('Đã nạp Preset "' + presetName + '" lên Discord!')));
+            } else {
+              showToast('⚠️ Đã điền vào form, nhưng áp dụng server lỗi: ' + (json.error || 'Unknown'), true);
+            }
+          } catch (e) {
+            showToast('❌ Lỗi kết nối khi nạp Preset lên Discord', true);
           }
         };
 
-        // Lưu Preset mới
-        document.getElementById('btnSavePreset').onclick = () => {
+        // Lưu Preset mới (đầy đủ toàn bộ tính năng mới + đồng bộ lên server)
+        document.getElementById('btnSavePreset').onclick = async () => {
           const nameInput = document.getElementById('newPresetName');
           const presetName = nameInput.value.trim();
           if (!presetName) {
@@ -3116,48 +3396,51 @@ app.get('/', (req, res) => {
             return;
           }
 
-          const currentConfig = {
-            rpcMode: document.getElementById('inpRpcMode').value,
-            profileLayout: document.getElementById('inpProfileLayout').value,
-            platformName: document.getElementById('inpPlatformName').value,
-            albumName: document.getElementById('inpAlbumName').value,
-            spotifyTrackId: document.getElementById('inpSpotifyTrackId').value,
-            spotifyAlbumId: document.getElementById('inpSpotifyAlbumId').value,
-            spotifyArtistIds: document.getElementById('inpSpotifyArtistIds').value,
-            spotifyImage: document.getElementById('inpSpotifyImage').value,
-            name: document.getElementById('inpName').value,
-            type: document.getElementById('inpType').value,
-            details: document.getElementById('inpDetails').value,
-            state: document.getElementById('inpState').value,
-            largeImage: document.getElementById('inpImage').value,
-            largeText: document.getElementById('inpImageText').value,
-            button1Label: document.getElementById('inpBtn1').value,
-            button1Url: document.getElementById('inpBtn1Url').value,
-            button2Label: document.getElementById('inpBtn2').value,
-            button2Url: document.getElementById('inpBtn2Url').value,
-            duration: document.getElementById('inpDuration').value
-          };
-
+          const currentConfig = collectCurrentFormConfig();
           const presets = getStoredPresets();
           presets[presetName] = currentConfig;
           localStorage.setItem('discord_widget_active_preset', presetName);
-          saveStoredPresets(presets);
+          saveStoredPresets(presets, false);
+
+          try {
+            const res = await fetch('/api/presets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: presetName, preset: currentConfig })
+            });
+            const json = await res.json();
+            if (json.success && json.presets) {
+              presetsCache = json.presets;
+              try { localStorage.setItem('discord_widget_presets', JSON.stringify(presetsCache)); } catch (e) {}
+              renderPresetOptions();
+              document.getElementById('presetSelect').value = presetName;
+            }
+          } catch (e) {}
+
           nameInput.value = '';
-          showToast('💾 Đã lưu thành Preset "' + presetName + '" vĩnh viễn!');
+          showToast('💾 Đã lưu Preset "' + presetName + '" (gồm Widget 2, Lyric & Layout) vĩnh viễn!');
         };
 
         // Xóa Preset
-        document.getElementById('btnDeletePreset').onclick = () => {
+        document.getElementById('btnDeletePreset').onclick = async () => {
           const select = document.getElementById('presetSelect');
-          if (select.value === 'Lamia (Mặc định)') {
+          const targetName = select.value;
+          if (targetName === 'Lamia (Mặc định)' || targetName === 'Ex Nihilo (Mặc định)') {
             alert('Không thể xóa Preset mặc định!');
             return;
           }
-          if (confirm('Bạn có chắc muốn xóa Preset: ' + select.value + '?')) {
+          if (confirm('Bạn có chắc muốn xóa Preset: ' + targetName + '?')) {
             const presets = getStoredPresets();
-            delete presets[select.value];
-            saveStoredPresets(presets);
-            showToast('🗑️ Đã xóa Preset');
+            delete presets[targetName];
+            saveStoredPresets(presets, false);
+            try {
+              await fetch('/api/presets/delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: targetName })
+              });
+            } catch (e) {}
+            showToast('🗑️ Đã xóa Preset "' + targetName + '"');
           }
         };
 
@@ -3178,13 +3461,21 @@ app.get('/', (req, res) => {
           const file = e.target.files[0];
           if (!file) return;
           const reader = new FileReader();
-          reader.onload = (event) => {
+          reader.onload = async (event) => {
             try {
               const imported = JSON.parse(event.target.result);
+              if (!imported || typeof imported !== 'object' || Array.isArray(imported)) {
+                throw new Error('Invalid JSON');
+              }
               const current = getStoredPresets();
-              const merged = { ...current, ...imported };
-              saveStoredPresets(merged);
-              showToast('📥 Đã nhập thành công các Preset từ file!');
+              const merged = { ...current };
+              for (const k in imported) {
+                if (imported[k] && typeof imported[k] === 'object') {
+                  merged[k] = normalizeClientPreset(imported[k]);
+                }
+              }
+              saveStoredPresets(merged, true);
+              showToast('📥 Đã nhập & đồng bộ thành công các Preset từ file!');
             } catch (err) {
               alert('File JSON không hợp lệ!');
             }
@@ -3198,6 +3489,12 @@ app.get('/', (req, res) => {
           const formData = new FormData(e.target);
           const data = Object.fromEntries(formData.entries());
           data.showTimestamp = true;
+          data.widget2Image = document.getElementById('inpWidget2Image').value.trim();
+          data.syncedLyrics = document.getElementById('inpSyncedLyrics').value || document.getElementById('taSyncedLyrics').value || '';
+          data.realtimeLyrics = document.getElementById('inpRealtimeLyrics').checked;
+          data.loopPlayback = document.getElementById('inpLoopPlayback').checked;
+          data.lyricOffsetSec = typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35;
+          data.previewImage = resolvePreviewImage(data.largeImage || data.spotifyImage);
 
           localStorage.setItem('discord_widget_last_applied', JSON.stringify(data));
 
@@ -3611,7 +3908,22 @@ app.get('/', (req, res) => {
         document.getElementById('lyricOffsetBadge').onclick = () => adjustLyricOffset(0.35 - lyricOffsetClient);
         setInterval(syncFromServerLive, 10000);
 
-        window.onload = () => {
+        window.onload = async () => {
+          const allPresets = getStoredPresets();
+          try {
+            const rawLocal = localStorage.getItem('discord_widget_presets');
+            if (rawLocal) {
+              const parsedLocal = JSON.parse(rawLocal);
+              const hasUnsynced = parsedLocal && Object.keys(parsedLocal).some(k => !serverPresetsSeed[k]);
+              if (hasUnsynced) {
+                fetch('/api/presets', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ presets: allPresets })
+                }).catch(() => {});
+              }
+            }
+          } catch (e) {}
           renderPresetOptions();
           renderRecentTracks();
           updateLivePreview();

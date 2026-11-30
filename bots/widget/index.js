@@ -3372,7 +3372,13 @@ app.get('/', (req, res) => {
               const curEl = document.getElementById('lyricLine_' + activeIdx);
               if (curEl) {
                 curEl.classList.add('active');
-                curEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                const lyricsContainer = document.getElementById('lyricsBox');
+                if (lyricsContainer && !lyricsContainer.matches(':hover')) {
+                  const boxRect = lyricsContainer.getBoundingClientRect();
+                  const curRect = curEl.getBoundingClientRect();
+                  const targetTop = lyricsContainer.scrollTop + (curRect.top - boxRect.top) - (lyricsContainer.clientHeight / 2) + (curEl.clientHeight / 2);
+                  lyricsContainer.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+                }
                 // Cập nhật State trong preview
                 if (document.getElementById('chkRealtimeLyrics').checked) {
                   document.getElementById('pvState').innerText = '🎤 ' + parsedLyricsClient[activeIdx].text;

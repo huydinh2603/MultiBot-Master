@@ -453,7 +453,32 @@ let playbackPaused = false;
 let pausedElapsedSec = 0;
 let lastPcSyncAt = 0;
 let lastPcSyncSource = '';
+let discordServerClockOffsetMs = 0; // Bu lech dong ho he thong Android/Termux so voi chuan UTC Discord/PC
 const sseClients = new Set();
+
+async function syncDiscordClockOffset() {
+  try {
+    const t0 = Date.now();
+    const res = await fetch('https://discord.com/api/v10/gateway', {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(5000)
+    });
+    const t1 = Date.now();
+    const dateStr = res.headers.get('date');
+    if (dateStr) {
+      // HTTP Date lam tron xuong giay -> +500ms de lay trung diem giay chinh xac
+      const discordMidMs = new Date(dateStr).getTime() + 500;
+      const localMidMs = Math.round((t0 + t1) / 2);
+      const offset = discordMidMs - localMidMs;
+      if (Math.abs(offset) > 1500) {
+        discordServerClockOffsetMs = offset;
+        addLog(`[Clock Sync] Phát hiện lệch đồng hồ hệ thống ${offset > 0 ? '+' : ''}${(offset / 1000).toFixed(2)}s so với Discord UTC -> Đã tự động bù!`);
+        if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'clock_sync' });
+      }
+    }
+  } catch (e) {}
+}
+setInterval(syncDiscordClockOffset, 10 * 60 * 1000).unref();
 
 function notifyDashboardClients(event = 'sync') {
   if (sseClients.size === 0) return;
@@ -551,8 +576,8 @@ function buildSpotifyActivity(client, { songTitle, rawArtist, albumPart, stateTe
   const largeTextStr = albumPart && albumPart !== songTitle ? `${rawArtist} • ${albumPart}` : rawArtist;
   spotify.setAssetsLargeText(largeTextStr.substring(0, 128));
 
-  const trackStartMs = Math.floor(playbackStartTime);
-  const trackEndMs = Math.floor(playbackStartTime + duration * 1000);
+  const trackStartMs = Math.floor(playbackStartTime + discordServerClockOffsetMs);
+  const trackEndMs = Math.floor(playbackStartTime + discordServerClockOffsetMs + duration * 1000);
   spotify.setStartTimestamp(trackStartMs).setEndTimestamp(trackEndMs);
 
   // status_display_type: 2 = DETAILS (Thẻ tên chỉ lấy trường details -> tên bài hát)
@@ -598,8 +623,8 @@ function buildListeningRichPresence(client, { headerName, detailsText, stateText
 function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, albumPart, lyricText, duration }) {
   const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
     (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
-  const trackStartMs = Math.floor(playbackStartTime);
-  const trackEndMs = Math.floor(playbackStartTime + duration * 1000);
+  const trackStartMs = Math.floor(playbackStartTime + discordServerClockOffsetMs);
+  const trackEndMs = Math.floor(playbackStartTime + discordServerClockOffsetMs + duration * 1000);
   const appId = (rpcConfig.applicationId && rpcConfig.applicationId.trim()) || '1538109455907033128';
   let w2AppId = (rpcConfig.widget2ApplicationId && rpcConfig.widget2ApplicationId.trim()) || '463151177836658699';
   if (w2AppId === appId) {
@@ -624,7 +649,7 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     } catch (e) {}
   }
   w1.status_display_type = 2;
-  w1.createdTimestamp = Date.now();
+  w1.createdTimestamp = Math.floor(Date.now() + discordServerClockOffsetMs);
 
   // Widget 2: Dung type WATCHING (3) + createdTimestamp cu hon de Discord luon xep Widget 1 (LISTENING) NAM BEN TREN
   const w2 = new RichPresence(client)
@@ -1384,6 +1409,16 @@ app.post('/api/spotify/sync-playback', async (req, res) => {
     lastPcSyncAt = now;
     lastPcSyncSource = sourceApp;
 
+    // Neu nhan duoc clientSentAt tu Windows PC -> tinh chinh xac tung mili-giay do lech dong ho Android vs PC/Discord
+    if (body.clientSentAt && Number(body.clientSentAt) > 1700000000000) {
+      const measuredSkew = Number(body.clientSentAt) - now;
+      if (Math.abs(measuredSkew) > 1200 && Math.abs(measuredSkew - discordServerClockOffsetMs) > 600) {
+        discordServerClockOffsetMs = measuredSkew;
+        addLog(`[Clock Sync] Cân chỉnh lệch đồng hồ Termux vs PC: ${(measuredSkew / 1000).toFixed(2)}s`);
+        if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'pc_clock_skew' });
+      }
+    }
+
     if (!title) {
       if (!wasConnected) notifyDashboardClients('pc_sync_ping');
       return res.json({ success: true, synced: false, reason: 'empty_title' });
@@ -1607,6 +1642,7 @@ app.get('/api/lyrics/live', (req, res) => {
     startTimestamp: rpcConfig.startTimestamp,
     accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
     lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
+    clockOffsetMs: discordServerClockOffsetMs,
     lastSentLyric: lastSentLyricText,
     lastBroadcastAt,
     nextSyncInMs: scheduledSyncAt > now ? scheduledSyncAt - now : 0,
@@ -2390,7 +2426,7 @@ app.get('/', (req, res) => {
               <button type="button" class="btn-ctrl btn-replay" id="btnRestartSong" title="Phát lại bài hát từ đầu">🔄 Về 0:00</button>
               <button type="button" class="btn-ctrl" id="btnForward10" title="Tua tiến 10 giây">⏩ +10s</button>
               <button type="button" class="btn-ctrl" id="btnOffsetMinus" title="Phát lời lên Discord chậm lại 0.5 giây">⏱️ Lời -0.5s</button>
-              <span id="lyricOffsetBadge" class="badge-mini" style="font-family:monospace;">Bù trễ Discord: +${Number(rpcConfig.lyricOffsetSec ?? 0.35)}s</span>
+              <span id="lyricOffsetBadge" class="badge-mini" style="font-family:monospace; cursor:pointer;" title="Bấm để đưa về mặc định +0.35s">Bù trễ Discord: +${Number(rpcConfig.lyricOffsetSec ?? 0.35)}s</span>
               <button type="button" class="btn-ctrl" id="btnOffsetPlus" title="Phát lời lên Discord sớm hơn 0.5 giây">⏱️ Lời +0.5s</button>
               <button type="button" class="btn-ctrl" id="btnFetchLyrics" title="Tự động tìm kiếm lời bài hát trên LRCLIB">🔍 Tự Tìm Lời LRCLIB</button>
               <button type="button" class="btn-ctrl" id="btnToggleLrcEditor" title="Mở khung chỉnh sửa hoặc dán file lời bài hát">✏️ Sửa / Dán Lời (LRC)</button>
@@ -3566,6 +3602,7 @@ app.get('/', (req, res) => {
 
         document.getElementById('btnOffsetMinus').onclick = () => adjustLyricOffset(-0.5);
         document.getElementById('btnOffsetPlus').onclick = () => adjustLyricOffset(0.5);
+        document.getElementById('lyricOffsetBadge').onclick = () => adjustLyricOffset(0.35 - lyricOffsetClient);
         setInterval(syncFromServerLive, 10000);
 
         window.onload = () => {
@@ -3623,6 +3660,9 @@ setInterval(() => {
 app.listen(PORT, async () => {
   addLog(`[Web Server] Đang lắng nghe trên cổng ${PORT}`);
   addLog(`[Bảo mật] SYNC_KEY hiện tại là: ${SYNC_KEY}`);
+
+  // Dong bo dong ho he thong voi may chu Discord UTC ngay khi khoi dong
+  syncDiscordClockOffset().catch(() => {});
 
   // Nạp cấu hình bài hát lưu trên Cloud trước khi kết nối Discord
   await syncConfigFromCloud();

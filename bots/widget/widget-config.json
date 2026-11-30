@@ -1,6 +1,7 @@
 {
   "applicationId": "1538109455907033128",
   "rpcMode": "spotify",
+  "profileLayout": "dual",
   "type": "LISTENING",
   "name": "Ex Nihilo",
   "details": "HOYO-MiX, MIREI",

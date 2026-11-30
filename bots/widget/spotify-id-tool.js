@@ -60,6 +60,7 @@ async function main() {
     const updated = {
       ...existing,
       rpcMode: 'spotify',
+      profileLayout: existing.profileLayout || 'dual',
       type: 'LISTENING',
       name: result.trackName,
       details: result.artistName || existing.details,

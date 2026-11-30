@@ -667,6 +667,30 @@ function resolveLyricText(activeLine, rawArtist) {
     : '🎵 ♪ ♫ ♪';
 }
 
+function stripPureLyricIcons(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F♪♫⏸▶•]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolvePureLyricText(activeLine, fallbackTitle = 'Music') {
+  const cleanFallback = stripPureLyricIcons(fallbackTitle) || String(fallbackTitle || 'Music').trim();
+  if (rpcConfig.realtimeLyrics !== false && parsedLyrics.length > 0) {
+    if (activeLine && activeLine.text && !/^🎵?\s*\[Nhạc/i.test(activeLine.text)) {
+      const cleaned = stripPureLyricIcons(activeLine.text);
+      if (cleaned) return cleaned;
+    }
+    return cleanFallback;
+  }
+  if (rpcConfig.state && rpcConfig.state.trim() && !/\[Nhạc/i.test(rpcConfig.state)) {
+    const cleanedState = stripPureLyricIcons(rpcConfig.state);
+    if (cleanedState) return cleanedState;
+  }
+  return cleanFallback;
+}
+
 function buildSpotifyActivity(client, { songTitle, rawArtist, albumPart, stateText, duration }) {
   const spotify = new SpotifyRPC(client)
     .setSongId(rpcConfig.spotifyTrackId.trim());
@@ -743,7 +767,7 @@ function buildListeningRichPresence(client, { headerName, detailsText, stateText
   return rpc;
 }
 
-function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, albumPart, lyricText, duration }) {
+function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, albumPart, lyricText, duration, nametagLyricMode = false }) {
   const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
     (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
   const trackStartMs = Math.floor(playbackStartTime + discordServerClockOffsetMs);
@@ -754,13 +778,13 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     w2AppId = appId === '463151177836658699' ? '1538109455907033128' : '463151177836658699';
   }
 
-  // Widget 1: Ten bai hat -> Lyric -> Thanh truot 1s (Khong gan buttons tranh xung dot timestamps tren Type 2)
+  // Widget 1: Ten bai hat -> Lyric -> Thanh truot 1s (status_display_type=1 de hien chi Lyric o the ten khi nametagLyricMode=true)
   const w1 = new RichPresence(client)
     .setApplicationId(appId)
     .setType('LISTENING')
     .setName(String(platformTitle || 'Spotify').substring(0, 128))
     .setDetails(String(songTitle || 'Music').substring(0, 128))
-    .setState(String(lyricText || '🎵 ♪ ♫ ♪').substring(0, 128))
+    .setState(String(lyricText || (nametagLyricMode ? songTitle : '🎵 ♪ ♫ ♪') || 'Music').substring(0, 128))
     .setStartTimestamp(trackStartMs)
     .setEndTimestamp(trackEndMs);
 
@@ -771,7 +795,7 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
       if (tooltip) w1.setAssetsLargeText(tooltip.substring(0, 128));
     } catch (e) {}
   }
-  w1.status_display_type = 2;
+  w1.status_display_type = nametagLyricMode ? 1 : 2;
   w1.createdTimestamp = Math.floor(Date.now() + discordServerClockOffsetMs);
 
   // Widget 2: Dung type WATCHING (3) + createdTimestamp cu hon de Discord luon xep Widget 1 (LISTENING) NAM BEN TREN
@@ -912,10 +936,13 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
     const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
     const albumPart = rpcConfig.albumName || rpcConfig.largeText || '';
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
-    const lyricText = playbackPaused
-      ? `⏸️ ${resolveLyricText(activeLine, rawArtist).replace(/^🎤\s*/, '')}`
-      : resolveLyricText(activeLine, rawArtist);
     const layout = rpcConfig.profileLayout || 'dual_2w3';
+    const isNametagLyric = layout === 'dual_2w3_lyric';
+    const lyricText = isNametagLyric
+      ? resolvePureLyricText(activeLine, songTitle)
+      : (playbackPaused
+        ? `⏸️ ${resolveLyricText(activeLine, rawArtist).replace(/^🎤\s*/, '')}`
+        : resolveLyricText(activeLine, rawArtist));
 
     const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
     const signature = isTextTimerLayout
@@ -955,14 +982,15 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
       return true;
     }
 
-    if (layout === 'dual_2w3') {
+    if (layout === 'dual_2w3' || layout === 'dual_2w3_lyric') {
       const [w1, w2] = buildDual2w3Activities(client, {
         songTitle,
         platformTitle,
         rawArtist,
         albumPart,
         lyricText,
-        duration
+        duration,
+        nametagLyricMode: layout === 'dual_2w3_lyric'
       });
       client.user.setPresence({ activities: [w1, w2], afk: false });
       scheduleNextRpcSync();
@@ -1425,7 +1453,7 @@ app.post('/api/quick-switch', async (req, res) => {
 // API đổi nhanh kiểu hiển thị Widget (2W-3 / 2W-2 / Spotify Clean / Single 4-Line) và ảnh nền Widget 2
 app.post('/api/quick-layout', (req, res) => {
   const { profileLayout, platformName, widget2Image, widget2ApplicationId } = req.body || {};
-  const validLayouts = ['dual_2w3', 'dual_2w2', 'spotify_clean', 'single_4line'];
+  const validLayouts = ['dual_2w3', 'dual_2w3_lyric', 'dual_2w2', 'spotify_clean', 'single_4line'];
   const updates = {};
 
   if (profileLayout && validLayouts.includes(profileLayout)) {
@@ -2488,6 +2516,7 @@ app.get('/', (req, res) => {
           <!-- Chuyen nhanh kieu trinh bay 1-Click -->
           <div class="layout-pills">
             <button type="button" class="layout-pill ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'active' : ''}" data-layout="dual_2w3" onclick="switchQuickLayout('dual_2w3')">✨ 2W-3 · 2 Widget Tách Biệt</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'dual_2w3_lyric' ? 'active' : ''}" data-layout="dual_2w3_lyric" onclick="switchQuickLayout('dual_2w3_lyric')">📝 2W-3 Lyric · Lời Sạch Ở Thẻ Tên</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'dual_2w2' ? 'active' : ''}" data-layout="dual_2w2" onclick="switchQuickLayout('dual_2w2')">🟢 2W-2 · SpotifyRPC + 555h</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'spotify_clean' ? 'active' : ''}" data-layout="spotify_clean" onclick="switchQuickLayout('spotify_clean')">🎧 Spotify Clean (1 Thẻ)</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'single_4line' ? 'active' : ''}" data-layout="single_4line" onclick="switchQuickLayout('single_4line')">🎵 Single 4-Line (1 Thẻ)</button>
@@ -2661,6 +2690,7 @@ app.get('/', (req, res) => {
                 <label>Kiểu Thẻ Profile:</label>
                 <select id="inpProfileLayout" name="profileLayout" onchange="document.getElementById('inpRpcMode').value = this.value === 'spotify_clean' ? 'spotify' : 'custom'; updateLivePreview();">
                   <option value="dual_2w3" ${(rpcConfig.profileLayout || 'dual_2w3') === 'dual_2w3' ? 'selected' : ''}>✨ 2W-3 · 2 Widget Tách Biệt (Lyric + Slider 1s &amp; Tên + Ảnh + 555h)</option>
+                  <option value="dual_2w3_lyric" ${rpcConfig.profileLayout === 'dual_2w3_lyric' ? 'selected' : ''}>📝 2W-3 Lyric · Giống 2W-3 + Hiện Chỉ Lyric Ở Thẻ Tên</option>
                   <option value="dual_2w2" ${rpcConfig.profileLayout === 'dual_2w2' ? 'selected' : ''}>🟢 2W-2 · SpotifyRPC Slider 1s + Widget 2 (555h)</option>
                   <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🎧 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Đồng hồ ghép)</option>
                   <option value="single_4line" ${rpcConfig.profileLayout === 'single_4line' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Progress Text 5s)</option>
@@ -3025,6 +3055,11 @@ app.get('/', (req, res) => {
           renderRecentTracks();
         }
 
+        function cleanClientPureLyric(txt, fallback) {
+          const cleaned = String(txt || '').replace(/[🎤🎵🎶🎧⏸▶•♪♫]/g, ' ').replace(/\\s+/g, ' ').trim();
+          return cleaned || String(fallback || 'Tên bài hát').trim();
+        }
+
         function updateLivePreview(forcedImg) {
           const name = document.getElementById('inpName').value;
           const details = document.getElementById('inpDetails').value;
@@ -3040,11 +3075,19 @@ app.get('/', (req, res) => {
           const coverSrc = resolvePreviewImage(spImg || imgVal, forcedImg);
           const w2Src = w2ImgVal ? resolvePreviewImage(w2ImgVal, '') : coverSrc;
 
-          const isDual = layout === 'dual_2w3' || layout === 'dual_2w2';
+          const isDual = layout.startsWith('dual_');
+          const pureLyricPreview = cleanClientPureLyric(
+            (typeof lastActiveLyricIdx === 'number' && lastActiveLyricIdx >= 0 && parsedLyricsClient[lastActiveLyricIdx])
+              ? parsedLyricsClient[lastActiveLyricIdx].text
+              : state,
+            name
+          );
           document.getElementById('pvName').innerText = layout === 'dual_2w2' ? (state || '🎤 Lyric...') : (name || 'Tên bài hát');
           document.getElementById('pvDetails').innerText = isDual ? '' : details;
           document.getElementById('pvDetails').style.display = isDual ? 'none' : 'block';
-          document.getElementById('pvState').innerText = layout === 'dual_2w2' ? (name || 'Tên bài hát') : (state || '🎵 ♪ ♫ ♪');
+          document.getElementById('pvState').innerText = layout === 'dual_2w2'
+            ? (name || 'Tên bài hát')
+            : (layout === 'dual_2w3_lyric' ? pureLyricPreview : (state || '🎵 ♪ ♫ ♪'));
           document.getElementById('pvImage').src = coverSrc;
           document.getElementById('pvProgressFill').style.background = layout === 'spotify_clean' || isDual ? '#ffffff' : '#1DB954';
           const b1 = document.getElementById('pvBtn1');
@@ -3061,7 +3104,7 @@ app.get('/', (req, res) => {
           document.getElementById('pvWidget2Image').src = w2Src;
           document.getElementById('pvWidget2Time').innerText = formatAccClient(accBaseTimestamp);
           document.getElementById('pvSingleAccRow').style.display = layout === 'single_4line' ? 'block' : 'none';
-          document.getElementById('pvNameplateText').innerText = name || 'Tên bài hát';
+          document.getElementById('pvNameplateText').innerText = layout === 'dual_2w3_lyric' ? pureLyricPreview : (name || 'Tên bài hát');
           document.getElementById('pvNameplatePlus').innerText = isDual ? '+1' : '';
 
           document.querySelectorAll('.layout-pill').forEach(btn => {
@@ -3678,7 +3721,14 @@ app.get('/', (req, res) => {
                 }
                 // Cập nhật State trong preview
                 if (document.getElementById('chkRealtimeLyrics').checked) {
-                  document.getElementById('pvState').innerText = '🎤 ' + parsedLyricsClient[activeIdx].text;
+                  const activeLayout = document.getElementById('inpProfileLayout').value || 'dual_2w3';
+                  if (activeLayout === 'dual_2w3_lyric') {
+                    const pureLine = cleanClientPureLyric(parsedLyricsClient[activeIdx].text, document.getElementById('inpName').value);
+                    document.getElementById('pvState').innerText = pureLine;
+                    document.getElementById('pvNameplateText').innerText = pureLine;
+                  } else {
+                    document.getElementById('pvState').innerText = '🎤 ' + parsedLyricsClient[activeIdx].text;
+                  }
                 }
               }
               lastActiveLyricIdx = activeIdx;

@@ -1,8 +1,9 @@
-const { Client, RichPresence, Options } = require('discord.js-selfbot-v13');
+const { Client, RichPresence, SpotifyRPC, Options } = require('discord.js-selfbot-v13');
 const WebSocketShard = require('discord.js-selfbot-v13/src/client/websocket/WebSocketShard');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const { resolveSpotifyMetadata, enrichSpotifyTrackById, extractSpotifyTrackId } = require('./spotify-resolver');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -20,31 +21,37 @@ app.use((req, res, next) => {
   next();
 });
 
-// Cấu hình Widget & Bộ đồng bộ Cloud vĩnh viễn (chống reset về Lamia khi Render restart)
+// Cấu hình Widget & Bộ đồng bộ Cloud vĩnh viễn (chống reset về Lamia khi restart)
 const CONFIG_FILE = path.join(__dirname, 'widget-config.json');
 const CLOUD_SYNC_URL = 'https://api.restful-api.dev/objects/ff808181a09d98f701a1b40f1cfd58cc';
 
 const defaultRpcConfig = {
   applicationId: '1538109455907033128',
+  rpcMode: 'spotify',
   type: 'LISTENING',
-  name: 'Gray Raven OST - Revelation (GhostFinal feat Kinoko)',
-  details: 'GhostFinal - Revelation feat Kinoko (Punishing)',
-  state: 'YouTube Music',
+  name: 'Ex Nihilo',
+  details: 'HOYO-MiX, MIREI',
+  albumName: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
+  state: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
   showTimestamp: true,
   startTimestamp: 1794022288011,
-  duration: 370,
-  syncedLyrics: '[04:40.60] Sometimes I think you will follow my pace\n[04:50.19] To the end of the world\n[04:54.72] Every time\n[04:58.07] Every time you go awayyy heyyy\n[05:04.27] I am chasing you\n[05:06.03] You are my Revelation\n[05:12.23] (Music outro)',
+  duration: 217,
+  spotifyTrackId: '616SbqaHgfOlrHV9KfrKi1',
+  spotifyAlbumId: '6IR9yubTDgxoRwgRRZoBPh',
+  spotifyArtistIds: ['2YvlK6lKiKVjXxsjvNbnqg', '7Lb6KifoVBVM3cAXiDvirw'],
+  spotifyImage: 'spotify:ab67616d0000b2734199ac448b383a22482bd097',
+  syncedLyrics: '',
   realtimeLyrics: true,
   loopPlayback: true,
-  largeImage: 'youtube:1W6B60hoa_Y',
-  largeText: 'Gray Raven OST - Revelation',
+  largeImage: 'spotify:ab67616d0000b2734199ac448b383a22482bd097',
+  largeText: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
   smallImage: '',
   smallText: '',
-  button1Label: 'Nghe trên YouTube',
-  button1Url: 'https://www.youtube.com/watch?v=1W6B60hoa_Y',
+  button1Label: 'Nghe trên Spotify',
+  button1Url: 'https://open.spotify.com/track/616SbqaHgfOlrHV9KfrKi1',
   button2Label: '',
   button2Url: '',
-  previewImage: 'https://i.ytimg.com/vi/1W6B60hoa_Y/hqdefault.jpg'
+  previewImage: 'https://i.scdn.co/image/ab67616d0000b2734199ac448b383a22482bd097'
 };
 
 // Phân giải lời bài hát định dạng LRC sang mảng timestamp [{ time: giây, text: string }]
@@ -67,7 +74,7 @@ function parseLrc(lrcText) {
       timestamps.push(min * 60 + sec + ms / 1000);
     }
     const text = trimmed.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
-    if (timestamps.length > 0 && text) {
+    if (timestamps.length > 0) {
       for (const time of timestamps) {
         result.push({ time, text });
       }
@@ -176,6 +183,17 @@ function formatProgressBar(elapsedSec, durationSec, barLength = 9) {
   return `[${bar}] ${fmt(elapsedSec)} / ${fmt(durationSec)}`;
 }
 
+// Tính thời gian tích lũy (H:MM:SS) từ startTimestamp gốc (554+ giờ)
+function formatAccumulatedTime(startMs) {
+  const base = Number(startMs) || 1794022288011;
+  const elapsedTotalSec = Math.max(0, Math.floor((Date.now() - base) / 1000));
+  const hrs = Math.floor(elapsedTotalSec / 3600);
+  const mins = Math.floor((elapsedTotalSec % 3600) / 60);
+  const secs = elapsedTotalSec % 60;
+  const pad = (n) => (n < 10 ? '0' : '') + n;
+  return `${hrs}:${pad(mins)}:${pad(secs)}`;
+}
+
 let playbackStartTime = Date.now();
 
 // Lấy dòng lời bài hát đang phát tại thời điểm hiện tại (theo tiến trình bài hát)
@@ -183,7 +201,7 @@ function getCurrentLyricLine(songElapsedSec = null) {
   if (!parsedLyrics || parsedLyrics.length === 0) return null;
   const now = Date.now();
   let elapsedSec = songElapsedSec !== null ? songElapsedSec : Math.max(0, (now - playbackStartTime) / 1000);
-  const duration = rpcConfig.duration || 240;
+  const duration = rpcConfig.duration || 217;
 
   if (duration > 0 && elapsedSec >= duration) {
     elapsedSec = elapsedSec % duration;
@@ -201,43 +219,79 @@ function getCurrentLyricLine(songElapsedSec = null) {
 
 let parsedLyrics = [];
 
+let hasLocalConfig = false;
 let rpcConfig = { ...defaultRpcConfig };
 if (fs.existsSync(CONFIG_FILE)) {
   try {
     const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    rpcConfig = { ...defaultRpcConfig, ...saved };
+    if (saved && saved.name) {
+      rpcConfig = { ...defaultRpcConfig, ...saved };
+      hasLocalConfig = true;
+    }
   } catch (e) {}
 }
 parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
 
 async function syncConfigFromCloud() {
-  try {
-    const res = await fetch(CLOUD_SYNC_URL, { headers: { 'Accept': 'application/json' } });
-    if (res.ok) {
-      const json = await res.json();
-      if (json && json.data && json.data.name) {
-        const localLyrics = rpcConfig.syncedLyrics;
-        rpcConfig = { ...defaultRpcConfig, ...json.data };
-        if (!rpcConfig.syncedLyrics && localLyrics) {
-          rpcConfig.syncedLyrics = localLyrics;
-        }
-        parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
-        try {
-          fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
-        } catch (e) {}
-        addLog(`[Cloud Sync] Đã nạp bài hát lưu trên Cloud: "${rpcConfig.name}" (Thời lượng: ${rpcConfig.duration || 0}s, Lời: ${parsedLyrics.length} dòng)`);
-        if (currentClient && currentClient.user) {
-          applyRPC(currentClient);
+  if (hasLocalConfig) {
+    addLog(`[Config] Đã nạp cấu hình cục bộ: "${rpcConfig.name}" (Mode: ${rpcConfig.rpcMode || 'spotify'}, Spotify ID: ${rpcConfig.spotifyTrackId || 'Auto'}, Lời: ${parsedLyrics.length} dòng)`);
+  } else {
+    try {
+      const res = await fetch(CLOUD_SYNC_URL, { headers: { 'Accept': 'application/json' } });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.data && json.data.name) {
+          rpcConfig = { ...defaultRpcConfig, ...json.data };
+          if (!rpcConfig.startTimestamp) rpcConfig.startTimestamp = 1794022288011;
+          parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+          addLog(`[Cloud Sync] Đã khôi phục bài hát từ Cloud: "${rpcConfig.name}"`);
         }
       }
+    } catch (e) {
+      addLog(`[Cloud Sync] Không thể kết nối Cloud Storage (${e.message}), dùng cấu hình mặc định.`);
     }
-  } catch (e) {
-    addLog(`[Cloud Sync] Không thể kết nối Cloud Storage: ${e.message}`);
+  }
+
+  // Tự động nhận diện Spotify ID nếu đang bật Spotify Mode mà chưa có ID
+  if (rpcConfig.rpcMode !== 'custom' && !rpcConfig.spotifyTrackId && rpcConfig.name) {
+    try {
+      const resolved = await resolveSpotifyMetadata({ track: rpcConfig.name, artist: rpcConfig.details });
+      if (resolved && resolved.found) {
+        rpcConfig.spotifyTrackId = resolved.trackId;
+        rpcConfig.spotifyAlbumId = resolved.albumId || '';
+        rpcConfig.spotifyArtistIds = resolved.artistIds || [];
+        rpcConfig.spotifyImage = resolved.spotifyImage || '';
+        if (resolved.albumName && !rpcConfig.albumName) rpcConfig.albumName = resolved.albumName;
+        if (!rpcConfig.duration && resolved.durationSec) rpcConfig.duration = resolved.durationSec;
+        addLog(`[Auto-ID] Đã tự nhận diện Spotify Track ID cho "${rpcConfig.name}": ${resolved.trackId}`);
+      }
+    } catch (err) {}
+  }
+
+  // Tự động nạp Lyric từ LRCLIB nếu chưa có lời đồng bộ local
+  if ((!rpcConfig.syncedLyrics || parsedLyrics.length === 0) && rpcConfig.name) {
+    try {
+      const lrc = await fetchSyncedLyrics(rpcConfig.name, rpcConfig.details);
+      if (lrc && lrc.syncedLyrics) {
+        rpcConfig.syncedLyrics = lrc.syncedLyrics;
+        parsedLyrics = parseLrc(rpcConfig.syncedLyrics);
+        addLog(`[Auto-Lyrics] Đã tự nạp ${parsedLyrics.length} dòng lời bài hát từ LRCLIB`);
+      }
+    } catch (err) {}
+  }
+
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
+  } catch (e) {}
+
+  if (currentClient && currentClient.user) {
+    applyRPC(currentClient);
   }
 }
 
 function saveRpcConfig(newCfg) {
   rpcConfig = { ...rpcConfig, ...newCfg };
+  if (!rpcConfig.startTimestamp) rpcConfig.startTimestamp = 1794022288011;
   if (rpcConfig.syncedLyrics !== undefined) {
     parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
   }
@@ -245,15 +299,25 @@ function saveRpcConfig(newCfg) {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
   } catch (e) {}
 
+  // Loai bo chuoi lyric qua dai (>400 ky tu) va nen artistIds khi day len restful-api.dev
+  const cloudPayload = { ...rpcConfig };
+  if (cloudPayload.syncedLyrics && cloudPayload.syncedLyrics.length > 400) {
+    delete cloudPayload.syncedLyrics;
+  }
+  if (Array.isArray(cloudPayload.spotifyArtistIds)) {
+    cloudPayload.spotifyArtistIds = cloudPayload.spotifyArtistIds.join(',');
+  }
+
   fetch(CLOUD_SYNC_URL, {
-    method: 'PUT',
+    method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'discord_widget_config', data: rpcConfig })
-  }).then(r => r.json()).then(() => {
-    addLog('[Cloud Sync] Đã sao lưu bài hát mới lên Cloud vĩnh viễn');
-  }).catch(err => {
-    console.error('[Cloud Sync Error]:', err.message);
-  });
+    body: JSON.stringify({ name: 'discord_widget_config', data: cloudPayload })
+  }).then(r => {
+    if (!r.ok) return null;
+    return r.json();
+  }).then((j) => {
+    if (j && j.id) addLog('[Cloud Sync] Đã sao lưu cấu hình lên Cloud thành công');
+  }).catch(() => {});
 }
 
 const botStatus = {
@@ -327,41 +391,109 @@ function safelyDestroyClient(clientInstance) {
   }
 }
 
+function syncPlaybackWindow(now = Date.now()) {
+  const duration = Math.max(1, Number(rpcConfig.duration) || 217);
+  let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
+  if (songElapsed >= duration) {
+    if (rpcConfig.loopPlayback !== false) {
+      playbackStartTime = now - ((now - playbackStartTime) % (duration * 1000));
+      songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
+    } else {
+      songElapsed = duration;
+    }
+  }
+  return { now, duration, songElapsed };
+}
+
 function applyRPC(client) {
   if (!client || !client.user) return;
   try {
+    // Bao dam presence.userId khop client.user.id de giu nguyen metadata/sync_id khi serialize SpotifyRPC
+    if (client.presence) {
+      client.presence.userId = client.user.id;
+    }
+
+    const { now, duration, songElapsed } = syncPlaybackWindow();
+    const activeLine = getCurrentLyricLine(songElapsed);
+    const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
+    const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
+
+    // PHƯƠNG ÁN 2 (HYBRID): GIẢ LẬP SPOTIFY NATIVE + LYRIC REAL-TIME + GIỜ TÍCH LŨY TEXT
+    if (rpcConfig.rpcMode !== 'custom' && rpcConfig.spotifyTrackId && rpcConfig.spotifyTrackId.trim()) {
+      const spotify = new SpotifyRPC(client)
+        .setSongId(rpcConfig.spotifyTrackId.trim());
+
+      if (rpcConfig.spotifyAlbumId && rpcConfig.spotifyAlbumId.trim()) {
+        spotify.setAlbumId(rpcConfig.spotifyAlbumId.trim());
+      }
+
+      const artistIdsArr = Array.isArray(rpcConfig.spotifyArtistIds)
+        ? rpcConfig.spotifyArtistIds
+        : String(rpcConfig.spotifyArtistIds || '').split(',').map(s => s.trim()).filter(Boolean);
+      if (artistIdsArr.length > 0) {
+        spotify.setArtistIds(...artistIdsArr);
+      }
+
+      const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
+        (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
+      if (coverImg) {
+        try {
+          spotify.setAssetsLargeImage(coverImg);
+        } catch (imgErr) {
+          addLog(`[Cảnh báo Spotify Image]: ${imgErr.message}`);
+        }
+      }
+
+      // Dòng 1 (Details): Tên bài hát + Số giờ tích lũy tự động cộng dồn từ 1794022288011
+      const songTitle = rpcConfig.name || 'Ex Nihilo';
+      const displayDetails = rpcConfig.showTimestamp !== false
+        ? `${songTitle} • ⏱️ ${accTime}`
+        : songTitle;
+      spotify.setDetails(displayDetails.substring(0, 128));
+
+      // Dòng 2 (State): Lời bài hát Karaoke thời gian thực 🎤
+      let displayState = rawArtist;
+      if (rpcConfig.realtimeLyrics !== false && parsedLyrics.length > 0) {
+        if (activeLine && activeLine.text) {
+          displayState = activeLine.text.startsWith('🎵') ? activeLine.text : `🎤 ${activeLine.text}`;
+        } else {
+          displayState = `🎵 [Nhạc dạo...] • ${rawArtist}`;
+        }
+      }
+      spotify.setState(displayState.substring(0, 128));
+
+      // Dòng 3 (Large Text): Nghệ sĩ & Album
+      const albumPart = rpcConfig.albumName || rpcConfig.largeText || '';
+      const largeTextStr = albumPart && albumPart !== songTitle
+        ? `${rawArtist} • ${albumPart}`
+        : rawArtist;
+      spotify.setAssetsLargeText(largeTextStr.substring(0, 128));
+
+      // Dòng 4 (Timestamps): Thanh trượt xanh lá Spotify Native chạy mượt 1 giây/lần
+      const trackStartMs = Math.floor(playbackStartTime);
+      const trackEndMs = Math.floor(playbackStartTime + duration * 1000);
+      spotify.setStartTimestamp(trackStartMs).setEndTimestamp(trackEndMs);
+
+      client.user.setPresence({ activities: [spotify], afk: false });
+      return;
+    }
+
+    // FALLBACK (LỰA CHỌN B): CUSTOM RPC VỚI ĐỒNG HỒ TÍCH LŨY NATIVE + THANH TIẾN TRÌNH TEXT
     const rpc = new RichPresence(client)
       .setApplicationId(rpcConfig.applicationId || '1538109455907033128')
       .setType(rpcConfig.type || 'LISTENING')
       .setName(rpcConfig.name || 'Music');
 
-    // 1. Tính toán tiến trình thời gian thực của bài hát hiện tại
-    const now = Date.now();
-    const duration = rpcConfig.duration || 240;
-    let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
-    if (duration > 0 && songElapsed >= duration) {
-      songElapsed = songElapsed % duration;
-    }
-
-    // 2. DÒNG 1 (Details): Hiển thị Thanh tiến trình trực quan [🔘────────] 01:24 / 04:00
     const progressBar = formatProgressBar(songElapsed, duration, 9);
-    let rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim() : '';
     let displayDetails = progressBar;
-    if (rawArtist) {
-      const cleanArtist = rawArtist.split('•')[0].trim();
-      if (cleanArtist.length <= 18) {
-        displayDetails = `${cleanArtist} • ${progressBar}`;
-      } else {
-        displayDetails = progressBar;
-      }
+    if (rawArtist && rawArtist.length <= 18) {
+      displayDetails = `${rawArtist} • ${progressBar}`;
     }
     rpc.setDetails(displayDetails.substring(0, 128));
 
-    // 3. DÒNG 2 (State): Hiển thị Lời bài hát Karaoke thời gian thực 🎤
     let displayState = '';
-    const activeLine = getCurrentLyricLine(songElapsed);
     if (rpcConfig.realtimeLyrics !== false && activeLine && activeLine.text) {
-      displayState = `🎤 ${activeLine.text}`;
+      displayState = activeLine.text.startsWith('🎵') ? activeLine.text : `🎤 ${activeLine.text}`;
     } else {
       displayState = rpcConfig.state && rpcConfig.state.trim() ? rpcConfig.state.trim() : '🎵 [Nhạc dạo...]';
     }
@@ -369,15 +501,11 @@ function applyRPC(client) {
       rpc.setState(displayState.substring(0, 128));
     }
 
-    // 4. MỐC THỜI GIAN: BẢO VỆ 100% SỐ GIỜ TÍCH LŨY (553+ GIỜ)
-    // Luôn giữ startTimestamp gốc (1794022288011 từ ngày 07/11/2026)
-    // KHÔNG setEndTimestamp để Discord không bị biến thành countdown và không mất giờ tích lũy!
     if (rpcConfig.showTimestamp !== false) {
       const permanentStart = rpcConfig.startTimestamp || 1794022288011;
       rpc.setStartTimestamp(permanentStart);
     }
 
-    // 5. Ảnh bìa & Tooltip
     if (rpcConfig.largeImage && rpcConfig.largeImage.trim()) {
       try {
         rpc.setAssetsLargeImage(rpcConfig.largeImage.trim());
@@ -406,14 +534,14 @@ function applyRPC(client) {
       rpc.addButton(rpcConfig.button2Label.trim(), rpcConfig.button2Url.trim());
     }
 
-    client.user.setActivity(rpc);
+    client.user.setPresence({ activities: [rpc], afk: false });
   } catch (error) {
     botStatus.lastError = error.message;
     addLog(`[Lỗi Rich Presence]: ${error.message}`);
   }
 }
 
-// Bộ giám sát thời gian thực: Cập nhật tiến trình & Lời bài hát mượt mà mỗi 5s
+// Bộ giám sát thời gian thực: Cập nhật Lyric & Số giờ tích lũy mỗi 5s (giữ nguyên mốc trackStart để thanh trượt xanh Spotify không bị giật)
 let lastBroadcastTime = 0;
 
 setInterval(() => {
@@ -422,19 +550,8 @@ setInterval(() => {
   if (now - lastBroadcastTime < 5000) return; // Bảo vệ Discord Gateway rate limit (tối đa 5 lần / 20s)
   lastBroadcastTime = now;
 
-  const duration = rpcConfig.duration || 191;
-  let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
-
-  // Nếu bài hát phát hết thời lượng -> Loop lại lượt phát mới
-  if (songElapsed >= duration) {
-    if (rpcConfig.loopPlayback !== false) {
-      playbackStartTime = now;
-      songElapsed = 0;
-    }
-  }
-
   applyRPC(currentClient);
-}, 3000).unref();
+}, 2500).unref();
 
 async function connectWithToken(token) {
   const cleanToken = (token || '').trim().replace(/^["']|["']$/g, '');
@@ -532,7 +649,7 @@ async function connectWithToken(token) {
   }
 }
 
-// Hàm nhận diện metadata bài hát từ Link kèm Thời lượng (Duration) và Lời đồng bộ (LRCLIB)
+// Hàm nhận diện metadata bài hát từ Link kèm Auto-ID Spotify & Lời đồng bộ (LRCLIB)
 async function parseMusicUrl(inputUrl) {
   const url = (inputUrl || '').trim();
   if (!url) throw new Error('Vui lòng cung cấp link bài hát');
@@ -540,11 +657,15 @@ async function parseMusicUrl(inputUrl) {
   let songName = '';
   let artist = '';
   let fullTitle = '';
+  let albumName = '';
   let largeImage = '';
   let previewImage = '';
   let button1Label = '';
   let button1Url = '';
   let detectedDuration = 0;
+
+  // Chạy nhận diện Spotify ID & Metadata đa nền tảng
+  const spMeta = await resolveSpotifyMetadata({ url });
 
   // 1. YouTube hoặc YouTube Music
   const ytMatch = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?|shorts)\/|.*[?&]v=)|youtu\.be\/|music\.youtube\.com\/watch\?v=)([^"&?\/\s]{11})/i);
@@ -568,41 +689,26 @@ async function parseMusicUrl(inputUrl) {
     const cleanRe = /\s*[\(\[\{](?:Official\s*(?:Music\s*Video|Video|Audio|Lyric\s*Video|MV)?|4K|HD|Remaster(?:ed)?|Lyrics?|Visualizer|Vietsub|Audio)[\)\]\}]/gi;
     songName = songName.replace(cleanRe, '').trim();
 
-    largeImage = `youtube:${videoId}`;
-    previewImage = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-    button1Label = 'Nghe trên YouTube';
-    button1Url = `https://www.youtube.com/watch?v=${videoId}`;
-
-    // Cố gắng trích xuất chính xác thời lượng video (seconds) từ mã nguồn trang YouTube
-    try {
-      const ytPage = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-      });
-      if (ytPage.ok) {
-        const html = await ytPage.text();
-        const secMatch = html.match(/"lengthSeconds":"(\d+)"/);
-        if (secMatch) {
-          detectedDuration = parseInt(secMatch[1], 10);
-        }
-      }
-    } catch (e) {}
+    largeImage = spMeta.found && spMeta.spotifyImage ? spMeta.spotifyImage : `youtube:${videoId}`;
+    previewImage = (spMeta.found && spMeta.previewImage) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    button1Label = spMeta.found ? 'Nghe trên Spotify' : 'Nghe trên YouTube';
+    button1Url = spMeta.found && spMeta.spotifyUrl ? spMeta.spotifyUrl : `https://www.youtube.com/watch?v=${videoId}`;
+    detectedDuration = spMeta.youtubeDurationSec || spMeta.durationSec || 0;
   }
   // 2. Spotify Track
-  else if (url.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i)) {
-    const spotifyMatch = url.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i);
-    const trackId = spotifyMatch[1];
-    const oembedUrl = `https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`;
-    const res = await fetch(oembedUrl);
-    if (!res.ok) throw new Error('Không thể lấy thông tin từ Spotify');
-    const data = await res.json();
-
-    fullTitle = data.title || 'Spotify Track';
-    songName = fullTitle;
-    artist = 'Spotify Artist';
-    largeImage = `spotify:${trackId}`;
-    previewImage = data.thumbnail_url || 'https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png';
+  else if (extractSpotifyTrackId(url)) {
+    if (!spMeta || !spMeta.found) {
+      throw new Error('Không thể lấy thông tin từ link Spotify này');
+    }
+    songName = spMeta.trackName;
+    artist = spMeta.artistName || 'Spotify Artist';
+    albumName = spMeta.albumName || '';
+    fullTitle = `${songName} - ${artist}`;
+    largeImage = spMeta.spotifyImage || '';
+    previewImage = spMeta.previewImage || '';
     button1Label = 'Nghe trên Spotify';
-    button1Url = `https://open.spotify.com/track/${trackId}`;
+    button1Url = spMeta.spotifyUrl;
+    detectedDuration = spMeta.durationSec || 0;
   }
   // 3. SoundCloud
   else if (url.includes('soundcloud.com')) {
@@ -614,12 +720,19 @@ async function parseMusicUrl(inputUrl) {
     fullTitle = data.title || 'SoundCloud Track';
     songName = fullTitle;
     artist = data.author_name || 'SoundCloud';
-    largeImage = data.thumbnail_url || '';
-    previewImage = data.thumbnail_url || '';
+    largeImage = (spMeta.found && spMeta.spotifyImage) || data.thumbnail_url || '';
+    previewImage = (spMeta.found && spMeta.previewImage) || data.thumbnail_url || '';
     button1Label = 'Nghe trên SoundCloud';
     button1Url = url;
+    detectedDuration = spMeta.durationSec || 0;
   } else {
     throw new Error('Định dạng link không được hỗ trợ (Hãy dán link YouTube, YouTube Music hoặc Spotify)');
+  }
+
+  if (spMeta.found) {
+    if (spMeta.trackName) songName = spMeta.trackName;
+    if (spMeta.artistName) artist = spMeta.artistName;
+    if (spMeta.albumName) albumName = spMeta.albumName;
   }
 
   // Tự động tìm kiếm Lời bài hát đồng bộ từ LRCLIB
@@ -635,20 +748,27 @@ async function parseMusicUrl(inputUrl) {
   } catch (lErr) {}
 
   return {
+    rpcMode: spMeta.found ? 'spotify' : (rpcConfig.rpcMode || 'spotify'),
     type: 'LISTENING',
     name: songName || fullTitle,
     details: artist,
-    state: 'YouTube Music',
+    albumName: albumName || spMeta.albumName || '',
+    state: albumName || artist || 'Spotify',
+    spotifyTrackId: spMeta.trackId || '',
+    spotifyAlbumId: spMeta.albumId || '',
+    spotifyArtistIds: spMeta.artistIds || [],
+    spotifyImage: spMeta.spotifyImage || '',
     largeImage,
     previewImage,
-    largeText: fullTitle,
+    largeText: albumName || fullTitle || songName,
     button1Label,
     button1Url,
     button2Label: '',
     button2Url: '',
     showTimestamp: true,
-    startTimestamp: Date.now(),
-    duration: detectedDuration || 240,
+    // BẢO TOÀN 100% MỐC THỜI GIAN TÍCH LŨY GỐC (KHÔNG RESET VỀ Date.now())
+    startTimestamp: rpcConfig.startTimestamp || 1794022288011,
+    duration: detectedDuration || 217,
     syncedLyrics,
     realtimeLyrics: !!syncedLyrics,
     loopPlayback: true
@@ -662,8 +782,9 @@ app.post('/api/parse-music', async (req, res) => {
     const info = await parseMusicUrl(url);
 
     if (req.body.autoApply) {
+      playbackStartTime = Date.now();
       saveRpcConfig(info);
-      addLog(`[Auto-Music] Đã tự động nhận diện bài hát: "${info.name}" (${info.details}) - Thời lượng: ${info.duration}s, Lời: ${parsedLyrics.length} dòng`);
+      addLog(`[Auto-Music] Đã nhận diện "${info.name}" (${info.details}) | Spotify ID: ${info.spotifyTrackId || 'N/A'} | Lời: ${parsedLyrics.length} dòng`);
       if (currentClient && currentClient.user) {
         applyRPC(currentClient);
       }
@@ -672,6 +793,72 @@ app.post('/api/parse-music', async (req, res) => {
     return res.json({ success: true, data: info });
   } catch (err) {
     return res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// API Công cụ Tự Động Nhận Diện Spotify ID (Từ tên bài hát, ca sĩ hoặc bất kỳ URL nào)
+app.post('/api/spotify/resolve', async (req, res) => {
+  try {
+    const { url, query, track, artist, autoApply, fetchLyrics } = req.body || {};
+    if (!url && !query && !track) {
+      return res.status(400).json({ success: false, error: 'Vui lòng nhập tên bài hát hoặc dán link Spotify / YouTube!' });
+    }
+
+    const meta = await resolveSpotifyMetadata({ url, query, track, artist });
+    if (!meta || !meta.found) {
+      return res.status(404).json({ success: false, error: 'Không tìm thấy Spotify ID khớp với bài hát này.', partial: meta });
+    }
+
+    let syncedLyrics = '';
+    if (fetchLyrics !== false) {
+      try {
+        const lrc = await fetchSyncedLyrics(meta.trackName, meta.artistName);
+        if (lrc && lrc.syncedLyrics) {
+          syncedLyrics = lrc.syncedLyrics;
+        }
+      } catch (e) {}
+    }
+
+    const payload = {
+      ...meta,
+      syncedLyrics
+    };
+
+    if (autoApply) {
+      const updates = {
+        rpcMode: 'spotify',
+        type: 'LISTENING',
+        name: meta.trackName,
+        details: meta.artistName || rpcConfig.details,
+        albumName: meta.albumName || '',
+        state: meta.albumName || meta.artistName || 'Spotify',
+        spotifyTrackId: meta.trackId,
+        spotifyAlbumId: meta.albumId || '',
+        spotifyArtistIds: meta.artistIds || [],
+        spotifyImage: meta.spotifyImage || '',
+        largeImage: meta.spotifyImage || rpcConfig.largeImage,
+        largeText: meta.albumName || meta.trackName,
+        previewImage: meta.previewImage || rpcConfig.previewImage,
+        duration: meta.durationSec || rpcConfig.duration || 217,
+        startTimestamp: rpcConfig.startTimestamp || 1794022288011,
+        button1Label: 'Nghe trên Spotify',
+        button1Url: meta.spotifyUrl
+      };
+      if (syncedLyrics) {
+        updates.syncedLyrics = syncedLyrics;
+        updates.realtimeLyrics = true;
+      }
+      playbackStartTime = Date.now();
+      saveRpcConfig(updates);
+      addLog(`[Auto-ID] Đã tự động nhận diện & bật Spotify Native cho "${meta.trackName}" (ID: ${meta.trackId})`);
+      if (currentClient && currentClient.user) {
+        applyRPC(currentClient);
+      }
+    }
+
+    return res.json({ success: true, data: payload });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -765,20 +952,19 @@ app.post('/api/lyrics/update', (req, res) => {
 
 // API lấy trạng thái tiến trình và lời bài hát thời gian thực (Live Timeline & Lyrics)
 app.get('/api/lyrics/live', (req, res) => {
-  const now = Date.now();
-  const start = rpcConfig.startTimestamp || now;
-  const duration = rpcConfig.duration || 0;
-  let elapsed = Math.max(0, (now - start) / 1000);
-  if (duration > 0 && elapsed >= duration) {
-    elapsed = elapsed % duration;
-  }
-  const currentLine = getCurrentLyricLine();
+  const { duration, songElapsed } = syncPlaybackWindow();
+  const currentLine = getCurrentLyricLine(songElapsed);
   res.json({
+    rpcMode: rpcConfig.rpcMode || 'spotify',
     name: rpcConfig.name,
     details: rpcConfig.details,
+    albumName: rpcConfig.albumName || '',
+    spotifyTrackId: rpcConfig.spotifyTrackId || '',
     duration,
-    elapsed,
+    elapsed: songElapsed,
+    playbackStartTime,
     startTimestamp: rpcConfig.startTimestamp,
+    accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
     realtimeLyrics: rpcConfig.realtimeLyrics !== false,
     loopPlayback: rpcConfig.loopPlayback !== false,
     currentLine,
@@ -786,19 +972,32 @@ app.get('/api/lyrics/live', (req, res) => {
   });
 });
 
-app.post('/api/update-config', (req, res) => {
+app.post('/api/update-config', async (req, res) => {
   const providedKey = req.headers['x-sync-key'] || req.body.key || req.query.key;
   if (!providedKey || providedKey !== SYNC_KEY) {
     return res.status(401).json({ success: false, error: 'Sai Secret Key (SYNC_KEY)' });
   }
 
+  let rawArtistIds = rpcConfig.spotifyArtistIds || [];
+  if (req.body.spotifyArtistIds !== undefined) {
+    rawArtistIds = Array.isArray(req.body.spotifyArtistIds)
+      ? req.body.spotifyArtistIds
+      : String(req.body.spotifyArtistIds).split(',').map(s => s.trim()).filter(Boolean);
+  }
+
   const updates = {
     applicationId: req.body.applicationId || rpcConfig.applicationId,
+    rpcMode: req.body.rpcMode || rpcConfig.rpcMode || 'spotify',
     type: req.body.type || rpcConfig.type,
     name: req.body.name || rpcConfig.name,
     details: req.body.details !== undefined ? req.body.details : rpcConfig.details,
+    albumName: req.body.albumName !== undefined ? req.body.albumName : rpcConfig.albumName,
     state: req.body.state !== undefined ? req.body.state : rpcConfig.state,
-    showTimestamp: req.body.showTimestamp === 'true' || req.body.showTimestamp === true,
+    showTimestamp: req.body.showTimestamp === undefined ? rpcConfig.showTimestamp : (req.body.showTimestamp === 'true' || req.body.showTimestamp === true),
+    spotifyTrackId: req.body.spotifyTrackId !== undefined ? String(req.body.spotifyTrackId).trim() : rpcConfig.spotifyTrackId,
+    spotifyAlbumId: req.body.spotifyAlbumId !== undefined ? String(req.body.spotifyAlbumId).trim() : rpcConfig.spotifyAlbumId,
+    spotifyArtistIds: rawArtistIds,
+    spotifyImage: req.body.spotifyImage !== undefined ? String(req.body.spotifyImage).trim() : rpcConfig.spotifyImage,
     largeImage: req.body.largeImage !== undefined ? req.body.largeImage : rpcConfig.largeImage,
     largeText: req.body.largeText !== undefined ? req.body.largeText : rpcConfig.largeText,
     smallImage: req.body.smallImage !== undefined ? req.body.smallImage : rpcConfig.smallImage,
@@ -813,14 +1012,40 @@ app.post('/api/update-config', (req, res) => {
     loopPlayback: req.body.loopPlayback !== undefined ? (req.body.loopPlayback === 'true' || req.body.loopPlayback === true) : rpcConfig.loopPlayback
   };
 
+  // Neu doi sang Spotify mode ma chua co Spotify Track ID (hoac doi bai hat moi khong kem ID) -> tu dong tim ID luon!
+  const trackChanged = updates.name && updates.name !== rpcConfig.name && !req.body.spotifyTrackId;
+  if (updates.rpcMode !== 'custom' && (!updates.spotifyTrackId || trackChanged)) {
+    try {
+      const autoRes = await resolveSpotifyMetadata({ track: updates.name, artist: updates.details });
+      if (autoRes && autoRes.found) {
+        updates.spotifyTrackId = autoRes.trackId;
+        updates.spotifyAlbumId = autoRes.albumId || '';
+        updates.spotifyArtistIds = autoRes.artistIds || [];
+        updates.spotifyImage = autoRes.spotifyImage || '';
+        if (autoRes.albumName && !updates.albumName) updates.albumName = autoRes.albumName;
+        if (!updates.largeImage || trackChanged) updates.largeImage = autoRes.spotifyImage || updates.largeImage;
+        addLog(`[Auto-ID] Tự động nhận diện Spotify ID cho "${updates.name}": ${autoRes.trackId}`);
+      }
+    } catch (e) {}
+  } else if (updates.spotifyTrackId && updates.spotifyTrackId !== rpcConfig.spotifyTrackId) {
+    try {
+      const enriched = await enrichSpotifyTrackById(updates.spotifyTrackId);
+      if (enriched && enriched.found) {
+        if (!updates.spotifyAlbumId) updates.spotifyAlbumId = enriched.albumId || '';
+        if (!updates.spotifyArtistIds?.length) updates.spotifyArtistIds = enriched.artistIds || [];
+        if (!updates.spotifyImage) updates.spotifyImage = enriched.spotifyImage || '';
+      }
+    } catch (e) {}
+  }
+
   saveRpcConfig(updates);
-  addLog(`[Cấu hình] Đã cập nhật Widget: "${updates.name}"`);
+  addLog(`[Cấu hình] Đã cập nhật Widget (${updates.rpcMode}): "${updates.name}"`);
 
   if (currentClient && currentClient.user) {
     applyRPC(currentClient);
-    return res.json({ success: true, message: 'Đã cập nhật Widget lên Discord ngay lập tức!' });
+    return res.json({ success: true, message: 'Đã cập nhật Widget lên Discord ngay lập tức!', rpcConfig });
   } else {
-    return res.json({ success: true, message: 'Đã lưu cấu hình (Đang chờ tài khoản kết nối).' });
+    return res.json({ success: true, message: 'Đã lưu cấu hình (Đang chờ tài khoản kết nối).', rpcConfig });
   }
 });
 
@@ -1289,15 +1514,15 @@ app.get('/', (req, res) => {
         <div class="card">
           <label>Mô phỏng hiển thị trên Discord (Live Preview):</label>
           <div class="preview-box">
-            <img id="pvImage" class="preview-img" src="${rpcConfig.largeImage || ''}" onerror="this.src='https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png'" />
+            <img id="pvImage" class="preview-img" src="${rpcConfig.previewImage || (rpcConfig.largeImage && rpcConfig.largeImage.startsWith('spotify:') ? 'https://i.scdn.co/image/' + rpcConfig.largeImage.slice(8) : (rpcConfig.largeImage || ''))}" onerror="this.src='https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png'" />
             <div class="preview-info">
-              <div id="pvType" class="preview-type">Đang nghe</div>
-              <div id="pvName" class="preview-name">${rpcConfig.name}</div>
+              <div id="pvType" class="preview-type">${rpcConfig.rpcMode !== 'custom' ? '🟢 Listening to Spotify' : 'Đang nghe'}</div>
+              <div id="pvName" class="preview-name">${rpcConfig.name} • ⏱️ ${formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011)}</div>
               <div id="pvDetails" class="preview-details">${rpcConfig.details || ''}</div>
-              <div id="pvState" class="preview-state">${rpcConfig.state || ''}</div>
+              <div id="pvState" class="preview-state">${rpcConfig.albumName || rpcConfig.state || ''}</div>
               <div id="pvTimeline" class="pv-timeline-container">
                 <span id="pvTimeElapsed" class="pv-time">0:00</span>
-                <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill"></div></div>
+                <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill" style="background:${rpcConfig.rpcMode !== 'custom' ? '#1DB954' : '#5865f2'};"></div></div>
                 <span id="pvTimeTotal" class="pv-time">0:00</span>
               </div>
               <div id="pvBtn1" class="preview-btn" style="${rpcConfig.button1Label ? '' : 'display:none;'}">${rpcConfig.button1Label || 'Nút bấm'}</div>
@@ -1374,13 +1599,37 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
+        <!-- TÍNH NĂNG MỚI: CÔNG CỤ TỰ ĐỘNG NHẬN DIỆN SPOTIFY ID (AUTO-ID TOOL) -->
+        <div class="card card-magic" style="border-color: #1DB954;">
+          <h3 style="margin-top: 0; color: #1DB954; display: flex; align-items: center; gap: 8px;">
+            🟢 Công Cụ Tự Động Nhận Diện Spotify ID (Phương án 2 Hybrid)
+          </h3>
+          <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 14px;">
+            Nhập <b>Tên bài hát - Ca sĩ</b> (VD: <i>Ex Nihilo - HOYO-MiX</i>) hoặc dán link <b>YouTube / Spotify</b>. Công cụ tự động dò tìm <b>Track ID, Album ID, Artist IDs, Cover Spotify & Lời LRCLIB</b> để bật thanh trượt xanh Spotify đồng thời giữ nguyên giờ tích lũy!
+          </p>
+
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <input type="text" id="spotifyQueryInput" placeholder="Nhập tên bài hát (VD: Ex Nihilo - HOYO-MiX) hoặc link YouTube/Spotify..." style="flex: 1; margin-bottom: 0;" />
+            <button type="button" id="btnResolveSpotify" class="btn-magic" style="background: #1DB954;">🔍 Tự Nhận Diện Spotify ID</button>
+          </div>
+          <div style="margin-top: 8px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap;">
+            <label style="text-transform: none; font-size: 12px; cursor: pointer;">
+              <input type="checkbox" id="chkSpotifyAutoApply" checked style="width: auto; margin-right: 6px; vertical-align: middle;" />
+              Tự động kích hoạt lên Discord & tìm lời LRCLIB ngay
+            </label>
+            <span id="spotifyResolveResult" style="font-size: 12px; color: #1DB954; font-family: monospace;">
+              ${rpcConfig.spotifyTrackId ? 'ID hiện tại: ' + rpcConfig.spotifyTrackId : 'Chưa có Spotify ID'}
+            </span>
+          </div>
+        </div>
+
         <!-- TÍNH NĂNG MỚI: DÁN LINK TỰ ĐỘNG NHẬN DIỆN BÀI HÁT -->
         <div class="card card-magic">
           <h3 style="margin-top: 0; color: #23a55a; display: flex; align-items: center; gap: 8px;">
             ✨ Tự Động Nhận Diện Bài Hát Bằng Link (1-Click)
           </h3>
           <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 14px;">
-            Chỉ cần dán link <b>YouTube</b>, <b>YouTube Music</b> hoặc <b>Spotify</b> vào ô dưới đây. Hệ thống sẽ <b>tự động trích xuất tên bài hát, ca sĩ, ảnh bìa và tạo nút nghe nhạc lên Discord chỉ trong 1 giây!</b>
+            Chỉ cần dán link <b>YouTube</b>, <b>YouTube Music</b> hoặc <b>Spotify</b> vào ô dưới đây. Hệ thống sẽ <b>tự động trích xuất tên bài hát, ca sĩ, ảnh bìa, Spotify ID và tạo nút nghe nhạc lên Discord chỉ trong 1 giây!</b>
           </p>
 
           <div style="display: flex; gap: 10px; flex-wrap: wrap;">
@@ -1431,6 +1680,42 @@ app.get('/', (req, res) => {
 
           <form id="configForm">
             <input type="hidden" name="key" value="${SYNC_KEY}" />
+
+            <div class="grid-2">
+              <div>
+                <label>Chế độ hiển thị (RPC Mode):</label>
+                <select id="inpRpcMode" name="rpcMode">
+                  <option value="spotify" ${rpcConfig.rpcMode !== 'custom' ? 'selected' : ''}>🟢 Phương án 2 Hybrid (Spotify Native + Lyric + Giờ tích lũy text)</option>
+                  <option value="custom" ${rpcConfig.rpcMode === 'custom' ? 'selected' : ''}>🎵 Lựa chọn B (Đồng hồ 554h native + Progress bar text + Lyric)</option>
+                </select>
+              </div>
+              <div>
+                <label>Tên Album (Album Name):</label>
+                <input type="text" id="inpAlbumName" name="albumName" placeholder="VD: Let There Be Laughter" value="${rpcConfig.albumName || ''}" />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <label>Spotify Track ID (Tự động hoặc nhập tay):</label>
+                <input type="text" id="inpSpotifyTrackId" name="spotifyTrackId" placeholder="VD: 616SbqaHgfOlrHV9KfrKi1" value="${rpcConfig.spotifyTrackId || ''}" />
+              </div>
+              <div>
+                <label>Spotify Album ID:</label>
+                <input type="text" id="inpSpotifyAlbumId" name="spotifyAlbumId" placeholder="VD: 6IR9yubTDgxoRwgRRZoBPh" value="${rpcConfig.spotifyAlbumId || ''}" />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <label>Spotify Artist IDs (Ngăn cách dấu phẩy):</label>
+                <input type="text" id="inpSpotifyArtistIds" name="spotifyArtistIds" placeholder="VD: 2YvlK6lKiKVjXxsjvNbnqg, ..." value="${Array.isArray(rpcConfig.spotifyArtistIds) ? rpcConfig.spotifyArtistIds.join(', ') : (rpcConfig.spotifyArtistIds || '')}" />
+              </div>
+              <div>
+                <label>Spotify Image Asset (spotify:...):</label>
+                <input type="text" id="inpSpotifyImage" name="spotifyImage" placeholder="VD: spotify:ab67616d..." value="${rpcConfig.spotifyImage || ''}" />
+              </div>
+            </div>
 
             <div class="grid-2">
               <div>
@@ -1584,10 +1869,20 @@ app.get('/', (req, res) => {
             const id = imgVal.replace('youtube:', '');
             return 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
           }
+          if (imgVal && imgVal.startsWith('spotify:')) {
+            const id = imgVal.replace('spotify:', '');
+            return 'https://i.scdn.co/image/' + id;
+          }
           return imgVal || '';
         }
 
         function fillFormWithPreset(data, previewUrl) {
+          document.getElementById('inpRpcMode').value = data.rpcMode || 'spotify';
+          document.getElementById('inpAlbumName').value = data.albumName || '';
+          document.getElementById('inpSpotifyTrackId').value = data.spotifyTrackId || '';
+          document.getElementById('inpSpotifyAlbumId').value = data.spotifyAlbumId || '';
+          document.getElementById('inpSpotifyArtistIds').value = Array.isArray(data.spotifyArtistIds) ? data.spotifyArtistIds.join(', ') : (data.spotifyArtistIds || '');
+          document.getElementById('inpSpotifyImage').value = data.spotifyImage || '';
           document.getElementById('inpName').value = data.name || '';
           document.getElementById('inpType').value = data.type || 'LISTENING';
           document.getElementById('inpDetails').value = data.details || '';
@@ -1598,6 +1893,19 @@ app.get('/', (req, res) => {
           document.getElementById('inpBtn1Url').value = data.button1Url || '';
           document.getElementById('inpBtn2').value = data.button2Label || '';
           document.getElementById('inpBtn2Url').value = data.button2Url || '';
+          if (data.duration) {
+            document.getElementById('inpDuration').value = data.duration;
+            document.getElementById('inpPlayerDuration').value = data.duration;
+            currentDuration = parseInt(data.duration, 10) || currentDuration;
+            document.getElementById('timelineScrubber').max = currentDuration;
+          }
+          if (data.syncedLyrics !== undefined) {
+            document.getElementById('taSyncedLyrics').value = data.syncedLyrics || '';
+            document.getElementById('inpSyncedLyrics').value = data.syncedLyrics || '';
+            parsedLyricsClient = parseLrcClient(data.syncedLyrics || '');
+            lastActiveLyricIdx = -1;
+            renderLyricsBox();
+          }
           updateLivePreview(previewUrl);
         }
 
@@ -1606,25 +1914,30 @@ app.get('/', (req, res) => {
           const details = document.getElementById('inpDetails').value;
           const state = document.getElementById('inpState').value;
           const imgVal = document.getElementById('inpImage').value;
+          const spImg = document.getElementById('inpSpotifyImage').value;
           const btn1 = document.getElementById('inpBtn1').value;
           const type = document.getElementById('inpType').value;
+          const rpcMode = document.getElementById('inpRpcMode').value;
 
           document.getElementById('pvName').innerText = name || 'Tên bài hát';
           document.getElementById('pvDetails').innerText = details;
           document.getElementById('pvState').innerText = state;
-          document.getElementById('pvImage').src = resolvePreviewImage(imgVal, forcedImg);
+          document.getElementById('pvImage').src = resolvePreviewImage(spImg || imgVal, forcedImg);
+          document.getElementById('pvProgressFill').style.background = rpcMode !== 'custom' ? '#1DB954' : '#5865f2';
           const b1 = document.getElementById('pvBtn1');
           b1.innerText = btn1 || 'Nút bấm';
           b1.style.display = btn1 ? 'inline-block' : 'none';
 
           const types = { PLAYING: 'Đang chơi', LISTENING: 'Đang nghe', WATCHING: 'Đang xem', COMPETING: 'Đang thi đấu', STREAMING: 'Đang phát trực tiếp' };
-          document.getElementById('pvType').innerText = types[type] || 'Đang nghe';
+          document.getElementById('pvType').innerText = rpcMode !== 'custom' ? '🟢 Listening to Spotify' : (types[type] || 'Đang nghe');
         }
 
-        ['inpName', 'inpDetails', 'inpState', 'inpImage', 'inpBtn1'].forEach(id => {
-          document.getElementById(id).addEventListener('input', () => updateLivePreview());
+        ['inpName', 'inpDetails', 'inpState', 'inpImage', 'inpBtn1', 'inpSpotifyImage', 'inpAlbumName'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener('input', () => updateLivePreview());
         });
         document.getElementById('inpType').addEventListener('change', () => updateLivePreview());
+        document.getElementById('inpRpcMode').addEventListener('change', () => updateLivePreview());
 
         function showToast(msg, isError = false) {
           const toast = document.getElementById('toast');
@@ -1633,6 +1946,71 @@ app.get('/', (req, res) => {
           toast.style.display = 'block';
           setTimeout(() => toast.style.display = 'none', 4000);
         }
+
+        // CÔNG CỤ TỰ ĐỘNG NHẬN DIỆN SPOTIFY ID
+        async function handleResolveSpotify() {
+          const q = (document.getElementById('spotifyQueryInput').value || '').trim();
+          const autoApply = document.getElementById('chkSpotifyAutoApply').checked;
+          if (!q) {
+            alert('Vui lòng nhập tên bài hát hoặc dán link Spotify / YouTube!');
+            return;
+          }
+
+          const isUrl = /^https?:\/\//i.test(q) || q.startsWith('spotify:track:');
+          const resEl = document.getElementById('spotifyResolveResult');
+          resEl.innerText = '⏳ Đang dò tìm Spotify Track ID, Album ID, Artist IDs...';
+          showToast('🔍 Đang tự động nhận diện Spotify ID...');
+
+          try {
+            const res = await fetch('/api/spotify/resolve', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(isUrl ? { url: q, autoApply, fetchLyrics: true } : { query: q, autoApply, fetchLyrics: true })
+            });
+            const json = await res.json();
+            if (json.success && json.data) {
+              const d = json.data;
+              resEl.innerText = '✅ Track: ' + d.trackId + (d.albumId ? ' | Album: ' + d.albumId : '');
+              const formPayload = {
+                rpcMode: 'spotify',
+                type: 'LISTENING',
+                name: d.trackName,
+                details: d.artistName,
+                albumName: d.albumName,
+                state: d.albumName || d.artistName,
+                spotifyTrackId: d.trackId,
+                spotifyAlbumId: d.albumId,
+                spotifyArtistIds: d.artistIds,
+                spotifyImage: d.spotifyImage,
+                largeImage: d.spotifyImage,
+                largeText: d.albumName || d.trackName,
+                button1Label: 'Nghe trên Spotify',
+                button1Url: d.spotifyUrl,
+                duration: d.durationSec,
+                syncedLyrics: d.syncedLyrics || ''
+              };
+              fillFormWithPreset(formPayload, d.previewImage);
+              if (autoApply) {
+                startTimestampClient = Date.now();
+                localStorage.setItem('discord_widget_last_applied', JSON.stringify(formPayload));
+                showToast('🟢 Đã bật Spotify Native cho "' + d.trackName + '" (ID: ' + d.trackId + ')!');
+              } else {
+                showToast('✅ Đã tìm thấy ID: ' + d.trackId + '! Hãy bấm Áp Dụng Lên Discord.');
+              }
+            } else {
+              resEl.innerText = '❌ Không tìm thấy Spotify ID phù hợp';
+              showToast('❌ ' + (json.error || 'Không tìm thấy trên Spotify'), true);
+            }
+          } catch (e) {
+            resEl.innerText = '❌ Lỗi kết nối';
+            showToast('❌ Không thể kết nối API nhận diện ID', true);
+          }
+        }
+
+        document.getElementById('btnResolveSpotify').onclick = handleResolveSpotify;
+        document.getElementById('spotifyQueryInput').addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); handleResolveSpotify(); }
+        });
 
         // TỰ ĐỘNG NHẬN DIỆN BÀI HÁT TỪ LINK
         async function handleParseMusic() {
@@ -1644,7 +2022,7 @@ app.get('/', (req, res) => {
           }
 
           const autoApply = document.getElementById('chkAutoApply').checked;
-          showToast('⏳ Đang nhận diện bài hát từ đường link...');
+          showToast('⏳ Đang nhận diện bài hát & Spotify ID từ đường link...');
 
           try {
             const res = await fetch('/api/parse-music', {
@@ -1656,6 +2034,7 @@ app.get('/', (req, res) => {
             if (json.success && json.data) {
               const info = json.data;
               fillFormWithPreset(info, info.previewImage);
+              if (autoApply) startTimestampClient = Date.now();
 
               // Tự động lưu bài này vào Preset & LocalStorage
               localStorage.setItem('discord_widget_last_applied', JSON.stringify(info));
@@ -1706,6 +2085,12 @@ app.get('/', (req, res) => {
           }
 
           const currentConfig = {
+            rpcMode: document.getElementById('inpRpcMode').value,
+            albumName: document.getElementById('inpAlbumName').value,
+            spotifyTrackId: document.getElementById('inpSpotifyTrackId').value,
+            spotifyAlbumId: document.getElementById('inpSpotifyAlbumId').value,
+            spotifyArtistIds: document.getElementById('inpSpotifyArtistIds').value,
+            spotifyImage: document.getElementById('inpSpotifyImage').value,
             name: document.getElementById('inpName').value,
             type: document.getElementById('inpType').value,
             details: document.getElementById('inpDetails').value,
@@ -1715,7 +2100,8 @@ app.get('/', (req, res) => {
             button1Label: document.getElementById('inpBtn1').value,
             button1Url: document.getElementById('inpBtn1Url').value,
             button2Label: document.getElementById('inpBtn2').value,
-            button2Url: document.getElementById('inpBtn2Url').value
+            button2Url: document.getElementById('inpBtn2Url').value,
+            duration: document.getElementById('inpDuration').value
           };
 
           const presets = getStoredPresets();
@@ -1789,6 +2175,7 @@ app.get('/', (req, res) => {
             });
             const json = await res.json();
             if (json.success) {
+              if (json.rpcConfig) fillFormWithPreset(json.rpcConfig, json.rpcConfig.previewImage);
               showToast('🚀 ' + json.message);
             } else {
               showToast('❌ ' + (json.error || 'Lỗi không xác định'), true);
@@ -1825,8 +2212,8 @@ app.get('/', (req, res) => {
 
 
         // --- REAL-TIME TIMELINE & KARAOKE LYRICS ENGINE (CLIENT-SIDE) ---
-        let currentDuration = parseInt("${rpcConfig.duration || 370}", 10);
-        let startTimestampClient = "${rpcConfig.startTimestamp || Date.now()}";
+        let currentDuration = parseInt("${rpcConfig.duration || 217}", 10);
+        let startTimestampClient = "${playbackStartTime || Date.now()}";
         let parsedLyricsClient = [];
         let isScrubbing = false;
         let lastActiveLyricIdx = -1;
@@ -2086,18 +2473,7 @@ app.get('/', (req, res) => {
 
         window.onload = () => {
           renderPresetOptions();
-          const lastApplied = localStorage.getItem('discord_widget_last_applied');
-          if (lastApplied) {
-            try {
-              const parsed = JSON.parse(lastApplied);
-              fillFormWithPreset(parsed);
-              fetch('/status').then(r => r.json()).then(st => {
-                if (st.rpcConfig && st.rpcConfig.name !== parsed.name) {
-                  document.getElementById('configForm').dispatchEvent(new Event('submit'));
-                }
-              }).catch(() => {});
-            } catch (e) {}
-          }
+          updateLivePreview();
         };
       </script>
     </body>

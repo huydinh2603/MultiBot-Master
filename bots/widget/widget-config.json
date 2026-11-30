@@ -1,18 +1,22 @@
 {
   "applicationId": "1538109455907033128",
   "type": "LISTENING",
-  "name": "Gray Raven OST - Revelation (GhostFinal feat Kinoko)",
-  "details": "GhostFinal - Revelation feat Kinoko (Punishing)",
+  "name": "Ex Nihilo",
+  "details": "HOYO-MiX - MIREI",
   "state": "YouTube Music",
   "showTimestamp": true,
   "startTimestamp": 1794022288011,
-  "largeImage": "youtube:1W6B60hoa_Y",
-  "largeText": "Gray Raven OST - Revelation",
+  "duration": 370,
+  "syncedLyrics": "[04:40.60] Sometimes I think you will follow my pace\n[04:50.19] To the end of the world\n[04:54.72] Every time\n[04:58.07] Every time you go awayyy heyyy\n[05:04.27] I am chasing you\n[05:06.03] You are my Revelation\n[05:12.23] (Music outro)",
+  "realtimeLyrics": true,
+  "loopPlayback": true,
+  "largeImage": "youtube:gzS8lB8g5hQ",
+  "largeText": "Ex Nihilo",
   "smallImage": "",
   "smallText": "",
   "button1Label": "Nghe trên YouTube",
-  "button1Url": "https://www.youtube.com/watch?v=1W6B60hoa_Y",
+  "button1Url": "https://www.youtube.com/watch?v=gzS8lB8g5hQ",
   "button2Label": "",
   "button2Url": "",
-  "previewImage": "https://i.ytimg.com/vi/1W6B60hoa_Y/hqdefault.jpg"
+  "previewImage": "https://i.ytimg.com/vi/gzS8lB8g5hQ/hqdefault.jpg"
 }

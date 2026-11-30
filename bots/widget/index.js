@@ -5,9 +5,8 @@ const fs = require('fs');
 const path = require('path');
 
 const app = express();
-const PORT = process.env.WIDGET_PORT || (process.env.ORCHESTRATOR ? 3005 : (process.env.PORT || 3000));
+const PORT = process.env.PORT || 3000;
 const SYNC_KEY = process.env.SYNC_KEY || 'LamiaSync2026';
-const PROXY_URL = (process.env.DISCORD_PROXY || process.env.PROXY_URL || process.env.USER_PROXY || '').trim();
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -32,7 +31,11 @@ const defaultRpcConfig = {
   details: 'GhostFinal - Revelation feat Kinoko (Punishing)',
   state: 'YouTube Music',
   showTimestamp: true,
-  startTimestamp: Date.now(),
+  startTimestamp: 1794022288011,
+  duration: 370,
+  syncedLyrics: '[04:40.60] Sometimes I think you will follow my pace\n[04:50.19] To the end of the world\n[04:54.72] Every time\n[04:58.07] Every time you go awayyy heyyy\n[05:04.27] I am chasing you\n[05:06.03] You are my Revelation\n[05:12.23] (Music outro)',
+  realtimeLyrics: true,
+  loopPlayback: true,
   largeImage: 'youtube:1W6B60hoa_Y',
   largeText: 'Gray Raven OST - Revelation',
   smallImage: '',
@@ -44,6 +47,160 @@ const defaultRpcConfig = {
   previewImage: 'https://i.ytimg.com/vi/1W6B60hoa_Y/hqdefault.jpg'
 };
 
+// Phân giải lời bài hát định dạng LRC sang mảng timestamp [{ time: giây, text: string }]
+function parseLrc(lrcText) {
+  if (!lrcText || typeof lrcText !== 'string') return [];
+  const lines = lrcText.split('\n');
+  const result = [];
+  const timeRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let match;
+    const timestamps = [];
+    timeRegex.lastIndex = 0;
+    while ((match = timeRegex.exec(trimmed)) !== null) {
+      const min = parseInt(match[1], 10);
+      const sec = parseInt(match[2], 10);
+      const ms = match[3] ? parseInt(match[3].padEnd(3, '0').substring(0, 3), 10) : 0;
+      timestamps.push(min * 60 + sec + ms / 1000);
+    }
+    const text = trimmed.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
+    if (timestamps.length > 0 && text) {
+      for (const time of timestamps) {
+        result.push({ time, text });
+      }
+    }
+  }
+  return result.sort((a, b) => a.time - b.time);
+}
+
+// Trích xuất các biến thể từ khóa tìm kiếm cho LRCLIB
+function extractCandidates(title, artist) {
+  const list = [];
+  const clean = (s) => (s || '').replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, '').replace(/feat\.?.*$/i, '').replace(/official\s*(video|audio|mv|music\s*video)/gi, '').trim();
+
+  list.push({ track: title, artist: artist });
+  list.push({ track: clean(title), artist: clean(artist) });
+
+  const parts = title.split(/[-–—|:]/);
+  if (parts.length >= 2) {
+    const left = clean(parts[0]);
+    const right = clean(parts.slice(1).join(' '));
+    list.push({ track: right, artist: left });
+    list.push({ track: right, artist: clean(artist) });
+    list.push({ track: right, artist: '' });
+    list.push({ track: left, artist: right });
+  }
+  list.push({ track: clean(title), artist: '' });
+
+  const seen = new Set();
+  return list.filter(item => {
+    const key = `${(item.track || '').toLowerCase()}|${(item.artist || '').toLowerCase()}`;
+    if (!item.track || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Tự động tìm kiếm Lời bài hát đồng bộ thời gian thực từ LRCLIB
+async function fetchSyncedLyrics(title, artist) {
+  try {
+    const candidates = extractCandidates(title, artist);
+    for (const cand of candidates) {
+      if (cand.track && cand.artist) {
+        const directUrl = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cand.track)}&artist_name=${encodeURIComponent(cand.artist)}`;
+        const res = await fetch(directUrl);
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.syncedLyrics) {
+            return {
+              duration: Math.round(data.duration || 0),
+              syncedLyrics: data.syncedLyrics,
+              trackName: data.trackName,
+              artistName: data.artistName
+            };
+          }
+        }
+      }
+
+      const q = `${cand.track} ${cand.artist}`.trim();
+      if (q) {
+        const searchUrl = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
+        const sRes = await fetch(searchUrl);
+        if (sRes.ok) {
+          const items = await sRes.json();
+          if (Array.isArray(items)) {
+            const found = items.find(i => i.syncedLyrics);
+            if (found) {
+              return {
+                duration: Math.round(found.duration || 0),
+                syncedLyrics: found.syncedLyrics,
+                trackName: found.trackName,
+                artistName: found.artistName
+              };
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[LRCLIB Error]:', err.message);
+  }
+  return null;
+}
+
+// Tạo thanh tiến trình ASCII trực quan hiển thị thời gian phát thực của video
+function formatProgressBar(elapsedSec, durationSec, barLength = 9) {
+  if (!durationSec || durationSec <= 0) durationSec = 240;
+  const progress = Math.min(1, Math.max(0, elapsedSec / durationSec));
+  const progressIndex = Math.min(barLength, Math.round(progress * barLength));
+
+  let bar = '';
+  for (let i = 0; i <= barLength; i++) {
+    if (i === progressIndex) {
+      bar += '🔘';
+    } else {
+      bar += '─';
+    }
+  }
+
+  const fmt = (s) => {
+    const sec = Math.max(0, Math.floor(s));
+    const m = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (rem < 10 ? '0' : '') + rem;
+  };
+
+  return `[${bar}] ${fmt(elapsedSec)} / ${fmt(durationSec)}`;
+}
+
+let playbackStartTime = Date.now();
+
+// Lấy dòng lời bài hát đang phát tại thời điểm hiện tại (theo tiến trình bài hát)
+function getCurrentLyricLine(songElapsedSec = null) {
+  if (!parsedLyrics || parsedLyrics.length === 0) return null;
+  const now = Date.now();
+  let elapsedSec = songElapsedSec !== null ? songElapsedSec : Math.max(0, (now - playbackStartTime) / 1000);
+  const duration = rpcConfig.duration || 240;
+
+  if (duration > 0 && elapsedSec >= duration) {
+    elapsedSec = elapsedSec % duration;
+  }
+
+  let active = null;
+  for (let i = parsedLyrics.length - 1; i >= 0; i--) {
+    if (elapsedSec >= parsedLyrics[i].time) {
+      active = parsedLyrics[i];
+      break;
+    }
+  }
+  return active || parsedLyrics[0];
+}
+
+let parsedLyrics = [];
+
 let rpcConfig = { ...defaultRpcConfig };
 if (fs.existsSync(CONFIG_FILE)) {
   try {
@@ -51,6 +208,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     rpcConfig = { ...defaultRpcConfig, ...saved };
   } catch (e) {}
 }
+parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
 
 async function syncConfigFromCloud() {
   try {
@@ -59,10 +217,11 @@ async function syncConfigFromCloud() {
       const json = await res.json();
       if (json && json.data && json.data.name) {
         rpcConfig = { ...defaultRpcConfig, ...json.data };
+        parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
         try {
           fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
         } catch (e) {}
-        addLog(`[Cloud Sync] Đã nạp bài hát lưu trên Cloud: "${rpcConfig.name}"`);
+        addLog(`[Cloud Sync] Đã nạp bài hát lưu trên Cloud: "${rpcConfig.name}" (Thời lượng: ${rpcConfig.duration || 0}s, Lời: ${parsedLyrics.length} dòng)`);
         if (currentClient && currentClient.user) {
           applyRPC(currentClient);
         }
@@ -75,6 +234,9 @@ async function syncConfigFromCloud() {
 
 function saveRpcConfig(newCfg) {
   rpcConfig = { ...rpcConfig, ...newCfg };
+  if (rpcConfig.syncedLyrics !== undefined) {
+    parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+  }
   try {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
   } catch (e) {}
@@ -97,8 +259,6 @@ const botStatus = {
   tokenPrefix: null,
   isLoggedIn: false,
   userTag: null,
-  proxyConfigured: Boolean(PROXY_URL),
-  proxyTarget: PROXY_URL ? PROXY_URL.replace(/:[^:@]+@/, ':****@') : null,
   lastError: null,
   debugMessages: []
 };
@@ -171,23 +331,53 @@ function applyRPC(client) {
       .setType(rpcConfig.type || 'LISTENING')
       .setName(rpcConfig.name || 'Music');
 
-    if (rpcConfig.details && rpcConfig.details.trim()) {
-      rpc.setDetails(rpcConfig.details.trim());
-    }
-    if (rpcConfig.state && rpcConfig.state.trim()) {
-      rpc.setState(rpcConfig.state.trim());
-    }
-
-    if (rpcConfig.showTimestamp) {
-      rpc.setStartTimestamp(rpcConfig.startTimestamp || Date.now());
+    // 1. Tính toán tiến trình thời gian thực của bài hát hiện tại
+    const now = Date.now();
+    const duration = rpcConfig.duration || 240;
+    let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
+    if (duration > 0 && songElapsed >= duration) {
+      songElapsed = songElapsed % duration;
     }
 
+    // 2. DÒNG 1 (Details): Hiển thị Thanh tiến trình trực quan [🔘────────] 01:24 / 04:00
+    const progressBar = formatProgressBar(songElapsed, duration, 9);
+    let rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim() : '';
+    let displayDetails = progressBar;
+    if (rawArtist) {
+      if (rawArtist.length <= 16) {
+        displayDetails = `${rawArtist} • ${progressBar}`;
+      } else {
+        displayDetails = progressBar;
+      }
+    }
+    rpc.setDetails(displayDetails.substring(0, 128));
+
+    // 3. DÒNG 2 (State): Hiển thị Lời bài hát Karaoke thời gian thực 🎤
+    let displayState = '';
+    const activeLine = getCurrentLyricLine(songElapsed);
+    if (rpcConfig.realtimeLyrics !== false && activeLine && activeLine.text) {
+      displayState = `🎤 ${activeLine.text}`;
+    } else {
+      displayState = rpcConfig.state && rpcConfig.state.trim() ? rpcConfig.state.trim() : (rawArtist || 'YouTube Music');
+    }
+    if (displayState) {
+      rpc.setState(displayState.substring(0, 128));
+    }
+
+    // 4. MỐC THỜI GIAN: BẢO VỆ 100% SỐ GIỜ TÍCH LŨY (553+ GIỜ)
+    // Luôn giữ startTimestamp gốc (1794022288011 từ ngày 07/11/2026)
+    // KHÔNG setEndTimestamp để Discord không bị biến thành countdown và không mất giờ tích lũy!
+    if (rpcConfig.showTimestamp !== false) {
+      const permanentStart = rpcConfig.startTimestamp || 1794022288011;
+      rpc.setStartTimestamp(permanentStart);
+    }
+
+    // 5. Ảnh bìa & Tooltip
     if (rpcConfig.largeImage && rpcConfig.largeImage.trim()) {
       try {
         rpc.setAssetsLargeImage(rpcConfig.largeImage.trim());
-        if (rpcConfig.largeText && rpcConfig.largeText.trim()) {
-          rpc.setAssetsLargeText(rpcConfig.largeText.trim());
-        }
+        const tooltip = `${rpcConfig.name} - ${rawArtist || 'Music'}`.trim();
+        rpc.setAssetsLargeText(tooltip.substring(0, 128));
       } catch (imgErr) {
         addLog(`[Cảnh báo Large Image]: ${imgErr.message}`);
       }
@@ -197,7 +387,7 @@ function applyRPC(client) {
       try {
         rpc.setAssetsSmallImage(rpcConfig.smallImage.trim());
         if (rpcConfig.smallText && rpcConfig.smallText.trim()) {
-          rpc.setAssetsSmallText(rpcConfig.smallText.trim());
+          rpc.setAssetsSmallText(rpcConfig.smallText.trim().substring(0, 128));
         }
       } catch (smErr) {
         addLog(`[Cảnh báo Small Image]: ${smErr.message}`);
@@ -212,34 +402,49 @@ function applyRPC(client) {
     }
 
     client.user.setActivity(rpc);
-    addLog(`[Discord] Đã cập nhật widget: "${rpcConfig.name}" (${rpcConfig.type})`);
   } catch (error) {
     botStatus.lastError = error.message;
     addLog(`[Lỗi Rich Presence]: ${error.message}`);
   }
 }
 
-function sanitizeToken(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  let token = raw.trim();
-  token = token.replace(/^["'`]|["'`]$/g, '').trim();
-  if (/^authorization:\s*/i.test(token)) {
-    token = token.replace(/^authorization:\s*/i, '').trim();
+// Bộ giám sát thời gian thực (Lựa chọn B): Cập nhật tiến trình & Lời bài hát mượt mà
+let lastBroadcastKey = null;
+let lastBroadcastTime = 0;
+
+setInterval(() => {
+  if (!currentClient || !currentClient.user || !botStatus.isLoggedIn) return;
+  const now = Date.now();
+  if (now - lastBroadcastTime < 4500) return; // Bảo vệ Discord rate limit
+
+  const duration = rpcConfig.duration || 240;
+  let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
+
+  // Nếu bài hát phát hết thời lượng -> Loop lại lượt phát mới
+  if (songElapsed >= duration) {
+    if (rpcConfig.loopPlayback !== false) {
+      playbackStartTime = now;
+      songElapsed = 0;
+    }
   }
-  if (/^bearer\s+/i.test(token)) {
-    token = token.replace(/^bearer\s+/i, '').trim();
+
+  // Tạo khóa nhận diện để cập nhật tiến trình và lời bài hát
+  const activeLine = getCurrentLyricLine(songElapsed);
+  const curLyric = activeLine ? activeLine.text : '';
+  const curBarIndex = Math.round((Math.min(1, songElapsed / (duration || 1))) * 9);
+  const broadcastKey = `${curBarIndex}|${curLyric}`;
+
+  if (broadcastKey !== lastBroadcastKey) {
+    lastBroadcastKey = broadcastKey;
+    lastBroadcastTime = now;
+    applyRPC(currentClient);
   }
-  if (/^bot\s+/i.test(token)) {
-    token = token.replace(/^bot\s+/i, '').trim();
-  }
-  token = token.replace(/^["'`]|["'`]$/g, '').trim();
-  return token;
-}
+}, 3000).unref();
 
 async function connectWithToken(token) {
-  const cleanToken = sanitizeToken(token);
+  const cleanToken = (token || '').trim().replace(/^["']|["']$/g, '');
   if (!cleanToken) {
-    throw new Error('Token rỗng hoặc không hợp lệ');
+    throw new Error('Token rỗng');
   }
 
   if (currentClient) {
@@ -255,7 +460,7 @@ async function connectWithToken(token) {
   botStatus.tokenPrefix = cleanToken.substring(0, 10) + '...';
   botStatus.lastError = null;
 
-  const clientOptions = {
+  const client = new Client({
     checkUpdate: false,
     makeCache: Options.cacheWithLimits({
       ApplicationCommandManager: 0,
@@ -275,53 +480,7 @@ async function connectWithToken(token) {
       UserManager: 0,
       VoiceStateManager: 0
     })
-  };
-
-  // Cấu hình Residential Proxy & Giả lập thông số Desktop Client Windows nếu có PROXY_URL
-  if (PROXY_URL) {
-    try {
-      const { ProxyAgent } = require('proxy-agent');
-      const agent = new ProxyAgent(PROXY_URL);
-      clientOptions.ws = {
-        agent: agent,
-        properties: {
-          $os: 'Windows',
-          $browser: 'Discord Client',
-          $device: '',
-          $browser_user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-          $browser_version: '128.0.0.0',
-          $os_version: '10',
-          $referrer: '',
-          $referring_domain: '',
-          $referrer_current: '',
-          $referring_domain_current: '',
-          $release_channel: 'stable',
-          $client_build_number: 330100,
-          $client_event_source: null
-        }
-      };
-      clientOptions.http = {
-        agent: agent
-      };
-      clientOptions.rest = {
-        agent: agent
-      };
-      addLog(`[Proxy] Đã kích hoạt Residential Proxy cho kết nối Discord: ${botStatus.proxyTarget}`);
-    } catch (proxyErr) {
-      addLog(`[Proxy Cảnh báo] Không thể kích hoạt ProxyAgent: ${proxyErr.message}`);
-    }
-  } else {
-    // Luôn giả lập Client properties chuẩn Windows để né bộ lọc packet thô của Discord
-    clientOptions.ws = {
-      properties: {
-        $os: 'Windows',
-        $browser: 'Discord Client',
-        $device: '',
-      }
-    };
-  }
-
-  const client = new Client(clientOptions);
+  });
   currentClient = client;
 
   client.ws.connect = async function() {
@@ -340,25 +499,6 @@ async function connectWithToken(token) {
   client.on('error', (err) => {
     botStatus.lastError = err.message;
     addLog(`[Discord Client Error]: ${err.message}`);
-  });
-
-  client.on('shardError', (err) => {
-    botStatus.lastError = err.message;
-    addLog(`[Shard Error]: ${err.message}`);
-  });
-
-  client.on('shardDisconnect', (event) => {
-    botStatus.isLoggedIn = false;
-    addLog(`[Shard Disconnect] Code: ${event.code}, Reason: ${event.reason || 'None'}`);
-    if (event.code === 4013) {
-      const warningMsg = 'LỖI 4013 (Invalid intent): Token hiện tại là BOT TOKEN (từ Discord Developer Portal), không phải USER TOKEN! Widget Rich Presence yêu cầu Discord USER TOKEN (tài khoản cá nhân) để hiển thị trạng thái trên profile của bạn.';
-      botStatus.lastError = warningMsg;
-      addLog(`[CẢNH BÁO QUAN TRỌNG] ${warningMsg}`);
-    } else if (event.code === 4004) {
-      const authMsg = 'LỖI 4004 (Authentication failed): Token không chính xác hoặc đã hết hạn/đổi mật khẩu. Vui lòng lấy lại USER_TOKEN mới từ F12 DevTools.';
-      botStatus.lastError = authMsg;
-      addLog(`[CẢNH BÁO] ${authMsg}`);
-    }
   });
 
   client.on('ready', () => {
@@ -388,23 +528,28 @@ async function connectWithToken(token) {
     addLog('[Discord] Token hợp lệ, đang đồng bộ dữ liệu...');
     return client;
   } catch (loginErr) {
-    let errMsg = loginErr.message;
-    if (errMsg && (errMsg.includes('TOKEN_INVALID') || errMsg.includes('An invalid token'))) {
-      errMsg = 'Token không hợp lệ. Vui lòng kiểm tra lại USER_TOKEN từ F12 DevTools.';
-    }
-    botStatus.lastError = errMsg;
+    botStatus.lastError = loginErr.message;
     if (currentClient === client) {
       safelyDestroyClient(client);
       currentClient = null;
     }
-    throw new Error(errMsg);
+    throw loginErr;
   }
 }
 
-// Hàm nhận diện metadata bài hát từ Link (YouTube / Spotify / SoundCloud)
+// Hàm nhận diện metadata bài hát từ Link kèm Thời lượng (Duration) và Lời đồng bộ (LRCLIB)
 async function parseMusicUrl(inputUrl) {
   const url = (inputUrl || '').trim();
   if (!url) throw new Error('Vui lòng cung cấp link bài hát');
+
+  let songName = '';
+  let artist = '';
+  let fullTitle = '';
+  let largeImage = '';
+  let previewImage = '';
+  let button1Label = '';
+  let button1Url = '';
+  let detectedDuration = 0;
 
   // 1. YouTube hoặc YouTube Music
   const ytMatch = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?|shorts)\/|.*[?&]v=)|youtu\.be\/|music\.youtube\.com\/watch\?v=)([^"&?\/\s]{11})/i);
@@ -415,9 +560,9 @@ async function parseMusicUrl(inputUrl) {
     if (!res.ok) throw new Error('Không thể lấy thông tin video YouTube');
     const data = await res.json();
 
-    let fullTitle = data.title || '';
-    let artist = data.author_name || 'YouTube';
-    let songName = fullTitle;
+    fullTitle = data.title || '';
+    artist = data.author_name || 'YouTube';
+    songName = fullTitle;
 
     const dashMatch = fullTitle.match(/^([^-–—|:]+)[\s]*[-–—|:][\s]*(.+)$/);
     if (dashMatch) {
@@ -428,71 +573,91 @@ async function parseMusicUrl(inputUrl) {
     const cleanRe = /\s*[\(\[\{](?:Official\s*(?:Music\s*Video|Video|Audio|Lyric\s*Video|MV)?|4K|HD|Remaster(?:ed)?|Lyrics?|Visualizer|Vietsub|Audio)[\)\]\}]/gi;
     songName = songName.replace(cleanRe, '').trim();
 
-    return {
-      type: 'LISTENING',
-      name: songName || fullTitle,
-      details: artist,
-      state: 'YouTube Music',
-      largeImage: `youtube:${videoId}`,
-      previewImage: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-      largeText: fullTitle,
-      button1Label: 'Nghe trên YouTube',
-      button1Url: `https://www.youtube.com/watch?v=${videoId}`,
-      button2Label: '',
-      button2Url: '',
-      showTimestamp: true
-    };
-  }
+    largeImage = `youtube:${videoId}`;
+    previewImage = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    button1Label = 'Nghe trên YouTube';
+    button1Url = `https://www.youtube.com/watch?v=${videoId}`;
 
+    // Cố gắng trích xuất chính xác thời lượng video (seconds) từ mã nguồn trang YouTube
+    try {
+      const ytPage = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+      });
+      if (ytPage.ok) {
+        const html = await ytPage.text();
+        const secMatch = html.match(/"lengthSeconds":"(\d+)"/);
+        if (secMatch) {
+          detectedDuration = parseInt(secMatch[1], 10);
+        }
+      }
+    } catch (e) {}
+  }
   // 2. Spotify Track
-  const spotifyMatch = url.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i);
-  if (spotifyMatch) {
+  else if (url.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i)) {
+    const spotifyMatch = url.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i);
     const trackId = spotifyMatch[1];
     const oembedUrl = `https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`;
     const res = await fetch(oembedUrl);
     if (!res.ok) throw new Error('Không thể lấy thông tin từ Spotify');
     const data = await res.json();
 
-    return {
-      type: 'LISTENING',
-      name: data.title || 'Spotify Track',
-      details: 'Spotify Track',
-      state: 'Spotify',
-      largeImage: `spotify:${trackId}`,
-      previewImage: data.thumbnail_url || 'https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png',
-      largeText: data.title || 'Spotify',
-      button1Label: 'Nghe trên Spotify',
-      button1Url: `https://open.spotify.com/track/${trackId}`,
-      button2Label: '',
-      button2Url: '',
-      showTimestamp: true
-    };
+    fullTitle = data.title || 'Spotify Track';
+    songName = fullTitle;
+    artist = 'Spotify Artist';
+    largeImage = `spotify:${trackId}`;
+    previewImage = data.thumbnail_url || 'https://assets-global.website-files.com/6257adef93867e50d84d30e2/636e0a6a49cf127bf92de1e2_icon_clyde_blurple_RGB.png';
+    button1Label = 'Nghe trên Spotify';
+    button1Url = `https://open.spotify.com/track/${trackId}`;
   }
-
   // 3. SoundCloud
-  if (url.includes('soundcloud.com')) {
+  else if (url.includes('soundcloud.com')) {
     const oembedUrl = `https://soundcloud.com/oembed?url=${encodeURIComponent(url)}&format=json`;
     const res = await fetch(oembedUrl);
     if (!res.ok) throw new Error('Không thể lấy thông tin từ SoundCloud');
     const data = await res.json();
 
-    return {
-      type: 'LISTENING',
-      name: data.title || 'SoundCloud Track',
-      details: data.author_name || 'SoundCloud Artist',
-      state: 'SoundCloud',
-      largeImage: data.thumbnail_url || '',
-      previewImage: data.thumbnail_url || '',
-      largeText: data.title || 'SoundCloud',
-      button1Label: 'Nghe trên SoundCloud',
-      button1Url: url,
-      button2Label: '',
-      button2Url: '',
-      showTimestamp: true
-    };
+    fullTitle = data.title || 'SoundCloud Track';
+    songName = fullTitle;
+    artist = data.author_name || 'SoundCloud';
+    largeImage = data.thumbnail_url || '';
+    previewImage = data.thumbnail_url || '';
+    button1Label = 'Nghe trên SoundCloud';
+    button1Url = url;
+  } else {
+    throw new Error('Định dạng link không được hỗ trợ (Hãy dán link YouTube, YouTube Music hoặc Spotify)');
   }
 
-  throw new Error('Định dạng link không được hỗ trợ (Hãy dán link YouTube, YouTube Music hoặc Spotify)');
+  // Tự động tìm kiếm Lời bài hát đồng bộ từ LRCLIB
+  let syncedLyrics = '';
+  try {
+    const lyricsData = await fetchSyncedLyrics(songName, artist);
+    if (lyricsData && lyricsData.syncedLyrics) {
+      syncedLyrics = lyricsData.syncedLyrics;
+      if (!detectedDuration && lyricsData.duration) {
+        detectedDuration = lyricsData.duration;
+      }
+    }
+  } catch (lErr) {}
+
+  return {
+    type: 'LISTENING',
+    name: songName || fullTitle,
+    details: artist,
+    state: 'YouTube Music',
+    largeImage,
+    previewImage,
+    largeText: fullTitle,
+    button1Label,
+    button1Url,
+    button2Label: '',
+    button2Url: '',
+    showTimestamp: true,
+    startTimestamp: Date.now(),
+    duration: detectedDuration || 240,
+    syncedLyrics,
+    realtimeLyrics: !!syncedLyrics,
+    loopPlayback: true
+  };
 }
 
 // API tự động nhận diện bài hát từ Link
@@ -503,7 +668,7 @@ app.post('/api/parse-music', async (req, res) => {
 
     if (req.body.autoApply) {
       saveRpcConfig(info);
-      addLog(`[Auto-Music] Đã tự động nhận diện và cập nhật: "${info.name}" (${info.details})`);
+      addLog(`[Auto-Music] Đã tự động nhận diện bài hát: "${info.name}" (${info.details}) - Thời lượng: ${info.duration}s, Lời: ${parsedLyrics.length} dòng`);
       if (currentClient && currentClient.user) {
         applyRPC(currentClient);
       }
@@ -558,6 +723,74 @@ app.post('/api/update-token', async (req, res) => {
   }
 });
 
+// API điều chỉnh thanh tiến trình Timeline (Seek) - Bảo toàn số giờ tích lũy gốc
+app.post('/api/lyrics/seek', (req, res) => {
+  const seekTime = parseFloat(req.body.seekTime);
+  if (isNaN(seekTime) || seekTime < 0) {
+    return res.status(400).json({ success: false, error: 'Thời gian seek không hợp lệ' });
+  }
+
+  playbackStartTime = Date.now() - Math.round(seekTime * 1000);
+  if (currentClient && currentClient.user) {
+    applyRPC(currentClient);
+  }
+  return res.json({ success: true, seekTime, playbackStartTime });
+});
+
+// API tìm kiếm lời bài hát tự động theo tên bài & ca sĩ
+app.post('/api/lyrics/search', async (req, res) => {
+  try {
+    const track = req.body.track || rpcConfig.name;
+    const artist = req.body.artist || rpcConfig.details;
+    const data = await fetchSyncedLyrics(track, artist);
+    if (!data || !data.syncedLyrics) {
+      return res.status(404).json({ success: false, error: 'Không tìm thấy lời bài hát đồng bộ trên LRCLIB' });
+    }
+    return res.json({ success: true, data });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// API cập nhật lời bài hát và thời lượng trực tiếp
+app.post('/api/lyrics/update', (req, res) => {
+  const { syncedLyrics, duration, realtimeLyrics, loopPlayback } = req.body;
+  const updates = {};
+  if (syncedLyrics !== undefined) updates.syncedLyrics = syncedLyrics;
+  if (duration !== undefined) updates.duration = parseInt(duration, 10) || 0;
+  if (realtimeLyrics !== undefined) updates.realtimeLyrics = realtimeLyrics === true || realtimeLyrics === 'true';
+  if (loopPlayback !== undefined) updates.loopPlayback = loopPlayback === true || loopPlayback === 'true';
+
+  saveRpcConfig(updates);
+  if (currentClient && currentClient.user) {
+    applyRPC(currentClient);
+  }
+  return res.json({ success: true, message: 'Đã cập nhật Lời & Thời lượng thành công!', linesCount: parsedLyrics.length });
+});
+
+// API lấy trạng thái tiến trình và lời bài hát thời gian thực (Live Timeline & Lyrics)
+app.get('/api/lyrics/live', (req, res) => {
+  const now = Date.now();
+  const start = rpcConfig.startTimestamp || now;
+  const duration = rpcConfig.duration || 0;
+  let elapsed = Math.max(0, (now - start) / 1000);
+  if (duration > 0 && elapsed >= duration) {
+    elapsed = elapsed % duration;
+  }
+  const currentLine = getCurrentLyricLine();
+  res.json({
+    name: rpcConfig.name,
+    details: rpcConfig.details,
+    duration,
+    elapsed,
+    startTimestamp: rpcConfig.startTimestamp,
+    realtimeLyrics: rpcConfig.realtimeLyrics !== false,
+    loopPlayback: rpcConfig.loopPlayback !== false,
+    currentLine,
+    parsedLyrics
+  });
+});
+
 app.post('/api/update-config', (req, res) => {
   const providedKey = req.headers['x-sync-key'] || req.body.key || req.query.key;
   if (!providedKey || providedKey !== SYNC_KEY) {
@@ -578,7 +811,11 @@ app.post('/api/update-config', (req, res) => {
     button1Label: req.body.button1Label !== undefined ? req.body.button1Label : rpcConfig.button1Label,
     button1Url: req.body.button1Url !== undefined ? req.body.button1Url : rpcConfig.button1Url,
     button2Label: req.body.button2Label !== undefined ? req.body.button2Label : rpcConfig.button2Label,
-    button2Url: req.body.button2Url !== undefined ? req.body.button2Url : rpcConfig.button2Url
+    button2Url: req.body.button2Url !== undefined ? req.body.button2Url : rpcConfig.button2Url,
+    duration: req.body.duration !== undefined ? (parseInt(req.body.duration, 10) || 0) : rpcConfig.duration,
+    syncedLyrics: req.body.syncedLyrics !== undefined ? req.body.syncedLyrics : rpcConfig.syncedLyrics,
+    realtimeLyrics: req.body.realtimeLyrics !== undefined ? (req.body.realtimeLyrics === 'true' || req.body.realtimeLyrics === true) : rpcConfig.realtimeLyrics,
+    loopPlayback: req.body.loopPlayback !== undefined ? (req.body.loopPlayback === 'true' || req.body.loopPlayback === true) : rpcConfig.loopPlayback
   };
 
   saveRpcConfig(updates);
@@ -785,6 +1022,257 @@ app.get('/', (req, res) => {
           z-index: 999;
           box-shadow: 0 4px 16px rgba(0,0,0,0.5);
         }
+
+        /* STYLES FOR REAL-TIME PLAYER & KARAOKE LYRICS */
+        .card-player {
+          border: 1px solid #5865f2;
+          background: linear-gradient(145deg, #23252b 0%, #1e1f23 100%);
+          box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+          position: relative;
+          overflow: hidden;
+        }
+        .card-player::before {
+          content: '';
+          position: absolute;
+          top: 0; left: 0; right: 0;
+          height: 3px;
+          background: linear-gradient(90deg, #5865f2, #eb459e, #23a55a);
+        }
+        .player-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 12px;
+          margin-bottom: 18px;
+          border-bottom: 1px solid rgba(255,255,255,0.08);
+          padding-bottom: 14px;
+        }
+        .sync-toggles {
+          display: flex;
+          gap: 16px;
+          align-items: center;
+          flex-wrap: wrap;
+        }
+        .toggle-label {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 13px;
+          font-weight: 600;
+          color: #dbdee1;
+          cursor: pointer;
+          background: rgba(255,255,255,0.06);
+          padding: 6px 12px;
+          border-radius: 20px;
+          border: 1px solid rgba(255,255,255,0.1);
+          transition: all 0.2s ease;
+        }
+        .toggle-label:hover {
+          background: rgba(88, 101, 242, 0.2);
+          border-color: #5865f2;
+        }
+        .timeline-wrapper {
+          background: rgba(0,0,0,0.25);
+          padding: 16px;
+          border-radius: 10px;
+          margin-bottom: 14px;
+          border: 1px solid rgba(255,255,255,0.05);
+        }
+        .timeline-labels {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 8px;
+        }
+        .time-text {
+          font-family: 'SF Mono', Consolas, monospace;
+          font-size: 14px;
+          font-weight: bold;
+          color: #00ffff;
+          min-width: 45px;
+        }
+        .player-song-title {
+          font-size: 14px;
+          font-weight: bold;
+          color: #f2f3f5;
+          text-align: center;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          padding: 0 10px;
+          flex: 1;
+        }
+        .timeline-slider {
+          -webkit-appearance: none;
+          width: 100%;
+          height: 8px;
+          border-radius: 5px;
+          background: #3f4147;
+          outline: none;
+          cursor: pointer;
+          transition: background 0.2s;
+        }
+        .timeline-slider::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          appearance: none;
+          width: 18px;
+          height: 18px;
+          border-radius: 50%;
+          background: #5865f2;
+          cursor: pointer;
+          box-shadow: 0 0 10px rgba(88, 101, 242, 0.8);
+          transition: transform 0.1s;
+        }
+        .timeline-slider::-webkit-slider-thumb:hover {
+          transform: scale(1.25);
+          background: #eb459e;
+        }
+        .player-controls {
+          display: flex;
+          gap: 10px;
+          flex-wrap: wrap;
+          margin-bottom: 18px;
+        }
+        .btn-ctrl {
+          background: rgba(255,255,255,0.08);
+          color: #f2f3f5;
+          border: 1px solid rgba(255,255,255,0.12);
+          padding: 8px 16px;
+          border-radius: 6px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.2s;
+        }
+        .btn-ctrl:hover {
+          background: #5865f2;
+          color: #fff;
+          border-color: #5865f2;
+          box-shadow: 0 0 10px rgba(88, 101, 242, 0.5);
+        }
+        .btn-replay {
+          background: rgba(35, 165, 90, 0.2);
+          border-color: #23a55a;
+          color: #23a55a;
+        }
+        .btn-replay:hover {
+          background: #23a55a;
+          color: #fff;
+        }
+
+        /* KARAOKE LYRICS BOX */
+        .lyrics-wrapper {
+          background: #141517;
+          border-radius: 12px;
+          border: 1px solid #35373c;
+          padding: 16px;
+          margin-bottom: 14px;
+        }
+        .lyrics-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          font-size: 12px;
+          font-weight: bold;
+          color: #949ba4;
+          margin-bottom: 12px;
+          text-transform: uppercase;
+          letter-spacing: 0.5px;
+        }
+        .lyrics-box {
+          height: 260px;
+          overflow-y: auto;
+          scroll-behavior: smooth;
+          padding: 10px 14px;
+          border-radius: 8px;
+          background: rgba(0,0,0,0.3);
+          border: 1px solid rgba(255,255,255,0.04);
+        }
+        .lyrics-box::-webkit-scrollbar {
+          width: 6px;
+        }
+        .lyrics-box::-webkit-scrollbar-thumb {
+          background: #3f4147;
+          border-radius: 3px;
+        }
+        .lyric-line {
+          padding: 8px 12px;
+          border-radius: 8px;
+          margin-bottom: 6px;
+          font-size: 14px;
+          color: #80848e;
+          cursor: pointer;
+          transition: all 0.25s ease;
+          display: flex;
+          gap: 12px;
+          align-items: center;
+        }
+        .lyric-line:hover {
+          background: rgba(255,255,255,0.05);
+          color: #dbdee1;
+        }
+        .lyric-line.active {
+          color: #ffffff;
+          font-size: 16px;
+          font-weight: bold;
+          background: linear-gradient(90deg, rgba(88,101,242,0.3) 0%, rgba(235,69,158,0.2) 100%);
+          border-left: 4px solid #00ffff;
+          padding-left: 14px;
+          box-shadow: 0 0 16px rgba(0, 255, 255, 0.2);
+          transform: scale(1.01);
+        }
+        .lyric-timestamp {
+          font-family: 'SF Mono', Consolas, monospace;
+          font-size: 12px;
+          opacity: 0.6;
+          min-width: 44px;
+        }
+        .lyric-line.active .lyric-timestamp {
+          color: #00ffff;
+          opacity: 1;
+        }
+        .lyric-text {
+          flex: 1;
+        }
+        .badge-mini {
+          font-size: 11px;
+          padding: 2px 8px;
+          background: rgba(255,255,255,0.1);
+          border-radius: 10px;
+          color: #dbdee1;
+        }
+        .lrc-editor-box {
+          background: #1e1f22;
+          padding: 14px;
+          border-radius: 8px;
+          border: 1px solid #3f4147;
+          margin-top: 10px;
+        }
+        .pv-timeline-container {
+          margin-top: 8px;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .pv-time {
+          font-size: 11px;
+          color: #949ba4;
+          font-family: monospace;
+        }
+        .pv-progress-bar {
+          flex: 1;
+          height: 4px;
+          background: #3f4147;
+          border-radius: 2px;
+          overflow: hidden;
+        }
+        .pv-progress-fill {
+          height: 100%;
+          width: 0%;
+          background: #5865f2;
+          transition: width 0.2s linear;
+        }
       </style>
     </head>
     <body>
@@ -812,7 +1300,81 @@ app.get('/', (req, res) => {
               <div id="pvName" class="preview-name">${rpcConfig.name}</div>
               <div id="pvDetails" class="preview-details">${rpcConfig.details || ''}</div>
               <div id="pvState" class="preview-state">${rpcConfig.state || ''}</div>
+              <div id="pvTimeline" class="pv-timeline-container">
+                <span id="pvTimeElapsed" class="pv-time">0:00</span>
+                <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill"></div></div>
+                <span id="pvTimeTotal" class="pv-time">0:00</span>
+              </div>
               <div id="pvBtn1" class="preview-btn" style="${rpcConfig.button1Label ? '' : 'display:none;'}">${rpcConfig.button1Label || 'Nút bấm'}</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- BẢNG ĐIỀU KHIỂN TIẾN TRÌNH & LỜI BÀI HÁT THỜI GIAN THỰC -->
+        <div class="card card-player">
+          <div class="player-header">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span style="font-size: 24px;">🎧</span>
+              <div>
+                <h3 style="margin: 0; color: #5865f2;">Tiến Trình & Lời Bài Hát Thời Gian Thực (Timeline & Lyrics)</h3>
+                <div style="font-size: 12px; color: var(--text-muted);">Tự động phát lời bài hát karaoke & tạo thanh thời gian chạy trực tiếp trên Discord</div>
+              </div>
+            </div>
+            <div class="sync-toggles">
+              <label class="toggle-label" title="Tự động phát câu hát hiện tại lên dòng trạng thái Discord">
+                <input type="checkbox" id="chkRealtimeLyrics" ${rpcConfig.realtimeLyrics !== false ? 'checked' : ''} />
+                🎤 Đồng bộ Lời lên Discord
+              </label>
+              <label class="toggle-label" title="Tự động lặp lại bài hát khi phát hết">
+                <input type="checkbox" id="chkLoopPlayback" ${rpcConfig.loopPlayback !== false ? 'checked' : ''} />
+                🔁 Lặp lại 24/7
+              </label>
+            </div>
+          </div>
+
+          <div class="player-body">
+            <!-- Thanh tiến trình Timeline -->
+            <div class="timeline-wrapper">
+              <div class="timeline-labels">
+                <span id="playerCurrentTime" class="time-text">00:00</span>
+                <span id="playerSongInfo" class="player-song-title">${rpcConfig.name}</span>
+                <span id="playerTotalTime" class="time-text">00:00</span>
+              </div>
+              <input type="range" id="timelineScrubber" min="0" max="${rpcConfig.duration || 370}" value="0" step="1" class="timeline-slider" />
+            </div>
+
+            <!-- Các nút điều khiển tua & tìm kiếm -->
+            <div class="player-controls">
+              <button type="button" class="btn-ctrl" id="btnRewind10" title="Tua lùi 10 giây">⏪ -10s</button>
+              <button type="button" class="btn-ctrl btn-replay" id="btnRestartSong" title="Phát lại bài hát từ đầu">🔄 Về 0:00</button>
+              <button type="button" class="btn-ctrl" id="btnForward10" title="Tua tiến 10 giây">⏩ +10s</button>
+              <button type="button" class="btn-ctrl" id="btnFetchLyrics" title="Tự động tìm kiếm lời bài hát trên LRCLIB">🔍 Tự Tìm Lời LRCLIB</button>
+              <button type="button" class="btn-ctrl" id="btnToggleLrcEditor" title="Mở khung chỉnh sửa hoặc dán file lời bài hát">✏️ Sửa / Dán Lời (LRC)</button>
+            </div>
+
+            <!-- Hộp Karaoke Lời bài hát thời gian thực -->
+            <div class="lyrics-wrapper">
+              <div class="lyrics-header">
+                <span>🎤 LỜI BÀI HÁT ĐỒNG BỘ (Bấm vào câu hát bất kỳ để nhảy tới đoạn đó):</span>
+                <span id="lyricsCountBadge" class="badge-mini">Đang nạp...</span>
+              </div>
+              <div id="lyricsBox" class="lyrics-box">
+                <!-- Nội dung lời sẽ được render ở đây -->
+              </div>
+            </div>
+
+            <!-- Khung chỉnh sửa Lời bài hát (Collapsible) -->
+            <div id="lrcEditorContainer" class="lrc-editor-box" style="display: none;">
+              <label style="font-weight: bold; margin-bottom: 6px; display: block;">Nội dung Lời bài hát (.lrc hoặc dán lời có timestamp):</label>
+              <textarea id="taSyncedLyrics" rows="6" placeholder="[00:15.20] Câu hát đầu tiên...&#10;[00:20.50] Câu hát thứ hai..." style="width: 100%; font-family: monospace; font-size: 13px;"></textarea>
+              <div style="display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap;">
+                <div style="display: flex; align-items: center; gap: 6px;">
+                  <label style="margin: 0; font-size: 13px;">Thời lượng (giây):</label>
+                  <input type="number" id="inpPlayerDuration" value="${rpcConfig.duration || 370}" style="width: 90px; margin: 0; padding: 6px;" />
+                </div>
+                <button type="button" id="btnSaveLyricsDirect" class="btn-sm btn-save-preset">💾 Lưu Lời & Đồng Bộ</button>
+                <button type="button" id="btnClearLyrics" class="btn-sm btn-del-preset">🗑️ Xóa Lời</button>
+              </div>
             </div>
           </div>
         </div>
@@ -935,6 +1497,27 @@ app.get('/', (req, res) => {
                 <input type="text" id="inpBtn2Url" name="button2Url" placeholder="https://..." value="${rpcConfig.button2Url || ''}" />
               </div>
             </div>
+
+            <div class="grid-2">
+              <div>
+                <label>Thời lượng bài hát (giây - tạo Timeline bar):</label>
+                <input type="number" id="inpDuration" name="duration" placeholder="VD: 215" value="${rpcConfig.duration || 370}" />
+              </div>
+              <div>
+                <label>Tùy chọn Đồng bộ thời gian thực:</label>
+                <div style="margin-top: 8px; display: flex; gap: 15px;">
+                  <label style="cursor: pointer; font-size: 13px;">
+                    <input type="checkbox" id="inpRealtimeLyrics" name="realtimeLyrics" value="true" ${rpcConfig.realtimeLyrics !== false ? 'checked' : ''} style="width: auto; vertical-align: middle;" />
+                    Phát lời lên trạng thái Discord
+                  </label>
+                  <label style="cursor: pointer; font-size: 13px;">
+                    <input type="checkbox" id="inpLoopPlayback" name="loopPlayback" value="true" ${rpcConfig.loopPlayback !== false ? 'checked' : ''} style="width: auto; vertical-align: middle;" />
+                    Lặp lại 24/7
+                  </label>
+                </div>
+              </div>
+            </div>
+            <input type="hidden" id="inpSyncedLyrics" name="syncedLyrics" value="${(rpcConfig.syncedLyrics || '').replace(/"/g, '&quot;')}" />
 
             <button type="submit" class="btn-submit">🚀 Áp Dụng Lên Discord Ngay Lập Tức</button>
           </form>
@@ -1245,6 +1828,267 @@ app.get('/', (req, res) => {
           }
         };
 
+
+        // --- REAL-TIME TIMELINE & KARAOKE LYRICS ENGINE (CLIENT-SIDE) ---
+        let currentDuration = parseInt("${rpcConfig.duration || 370}", 10);
+        let startTimestampClient = "${rpcConfig.startTimestamp || Date.now()}";
+        let parsedLyricsClient = [];
+        let isScrubbing = false;
+        let lastActiveLyricIdx = -1;
+
+        function parseLrcClient(text) {
+          if (!text) return [];
+          const lines = text.split('\n');
+          const res = [];
+          const regex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+          for (const line of lines) {
+            const tr = line.trim();
+            if (!tr) continue;
+            let m;
+            const times = [];
+            regex.lastIndex = 0;
+            while ((m = regex.exec(tr)) !== null) {
+              const min = parseInt(m[1], 10);
+              const sec = parseInt(m[2], 10);
+              const ms = m[3] ? parseInt(m[3].padEnd(3, '0').substring(0, 3), 10) : 0;
+              times.push(min * 60 + sec + ms / 1000);
+            }
+            const cleanText = tr.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
+            if (times.length > 0 && cleanText) {
+              for (const t of times) res.push({ time: t, text: cleanText });
+            }
+          }
+          return res.sort((a, b) => a.time - b.time);
+        }
+
+        function formatTime(seconds) {
+          const s = Math.max(0, Math.floor(seconds));
+          const m = Math.floor(s / 60);
+          const rem = s % 60;
+          return (m < 10 ? '0' : '') + m + ':' + (rem < 10 ? '0' : '') + rem;
+        }
+
+        function renderLyricsBox() {
+          const box = document.getElementById('lyricsBox');
+          const badge = document.getElementById('lyricsCountBadge');
+          box.innerHTML = '';
+          if (!parsedLyricsClient || parsedLyricsClient.length === 0) {
+            box.innerHTML = '<div style="text-align: center; color: #949ba4; padding: 40px 0; font-size: 14px;">Chưa có lời đồng bộ cho bài hát này.<br><span style="font-size: 12px; color: #5865f2;">Hãy bấm nút <b>🔍 Tự Tìm Lời LRCLIB</b> hoặc dán lời để hiển thị karaoke!</span></div>';
+            badge.innerText = '0 câu';
+            return;
+          }
+          badge.innerText = parsedLyricsClient.length + ' câu';
+          parsedLyricsClient.forEach((item, index) => {
+            const div = document.createElement('div');
+            div.className = 'lyric-line';
+            div.id = 'lyricLine_' + index;
+            div.innerHTML = '<span class="lyric-timestamp">[' + formatTime(item.time) + ']</span><span class="lyric-text">' + item.text + '</span>';
+            div.onclick = () => seekToTimestamp(item.time);
+            box.appendChild(div);
+          });
+        }
+
+        async function seekToTimestamp(sec) {
+          const seekTime = Math.max(0, Math.min(sec, currentDuration || 9999));
+          startTimestampClient = Date.now() - Math.round(seekTime * 1000);
+          document.getElementById('timelineScrubber').value = seekTime;
+          showToast('⏩ Đã chuyển bài hát đến: ' + formatTime(seekTime));
+          try {
+            await fetch('/api/lyrics/seek', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ seekTime })
+            });
+          } catch (e) {}
+        }
+
+        // Vòng lặp cập nhật tiến trình & karaoke mượt mà (mỗi 100ms)
+        setInterval(() => {
+          const now = Date.now();
+          const start = parseInt(startTimestampClient, 10) || now;
+          const duration = currentDuration || 370;
+          let elapsed = (now - start) / 1000;
+
+          // Xử lý Loop bài hát
+          if (elapsed >= duration && document.getElementById('chkLoopPlayback').checked) {
+            startTimestampClient = now;
+            elapsed = 0;
+          }
+
+          const curTimeStr = formatTime(elapsed);
+          const totalTimeStr = formatTime(duration);
+
+          document.getElementById('playerCurrentTime').innerText = curTimeStr;
+          document.getElementById('playerTotalTime').innerText = totalTimeStr;
+          document.getElementById('pvTimeElapsed').innerText = curTimeStr;
+          document.getElementById('pvTimeTotal').innerText = totalTimeStr;
+
+          const pct = Math.min(100, Math.max(0, (elapsed / (duration || 1)) * 100));
+          document.getElementById('pvProgressFill').style.width = pct + '%';
+
+          if (!isScrubbing) {
+            document.getElementById('timelineScrubber').value = elapsed;
+          }
+
+          // Cập nhật câu hát Karaoke active
+          if (parsedLyricsClient.length > 0) {
+            let activeIdx = -1;
+            for (let i = parsedLyricsClient.length - 1; i >= 0; i--) {
+              if (elapsed >= parsedLyricsClient[i].time) {
+                activeIdx = i;
+                break;
+              }
+            }
+
+            if (activeIdx !== -1 && activeIdx !== lastActiveLyricIdx) {
+              if (lastActiveLyricIdx !== -1) {
+                const prevEl = document.getElementById('lyricLine_' + lastActiveLyricIdx);
+                if (prevEl) prevEl.classList.remove('active');
+              }
+              const curEl = document.getElementById('lyricLine_' + activeIdx);
+              if (curEl) {
+                curEl.classList.add('active');
+                curEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                // Cập nhật State trong preview
+                if (document.getElementById('chkRealtimeLyrics').checked) {
+                  document.getElementById('pvState').innerText = '🎤 ' + parsedLyricsClient[activeIdx].text;
+                }
+              }
+              lastActiveLyricIdx = activeIdx;
+            }
+          }
+        }, 100);
+
+        // Xử lý kéo thanh Scrubber
+        const scrubber = document.getElementById('timelineScrubber');
+        scrubber.addEventListener('mousedown', () => { isScrubbing = true; });
+        scrubber.addEventListener('touchstart', () => { isScrubbing = true; });
+        scrubber.addEventListener('change', () => {
+          isScrubbing = false;
+          seekToTimestamp(parseFloat(scrubber.value));
+        });
+
+        // Nút điều khiển
+        document.getElementById('btnRewind10').onclick = () => {
+          const now = Date.now();
+          const start = parseInt(startTimestampClient, 10) || now;
+          const cur = Math.max(0, (now - start) / 1000);
+          seekToTimestamp(cur - 10);
+        };
+        document.getElementById('btnForward10').onclick = () => {
+          const now = Date.now();
+          const start = parseInt(startTimestampClient, 10) || now;
+          const cur = Math.max(0, (now - start) / 1000);
+          seekToTimestamp(cur + 10);
+        };
+        document.getElementById('btnRestartSong').onclick = () => {
+          seekToTimestamp(0);
+        };
+
+        // Bật/tắt editor LRC
+        document.getElementById('btnToggleLrcEditor').onclick = () => {
+          const ed = document.getElementById('lrcEditorContainer');
+          ed.style.display = ed.style.display === 'none' ? 'block' : 'none';
+        };
+
+        // Tự tìm lời LRCLIB
+        document.getElementById('btnFetchLyrics').onclick = async () => {
+          const track = document.getElementById('inpName').value;
+          const artist = document.getElementById('inpDetails').value;
+          showToast('⏳ Đang tìm kiếm lời bài hát trên LRCLIB...');
+          try {
+            const res = await fetch('/api/lyrics/search', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ track, artist })
+            });
+            const json = await res.json();
+            if (json.success && json.data) {
+              const d = json.data;
+              document.getElementById('taSyncedLyrics').value = d.syncedLyrics;
+              document.getElementById('inpSyncedLyrics').value = d.syncedLyrics;
+              if (d.duration) {
+                document.getElementById('inpDuration').value = d.duration;
+                document.getElementById('inpPlayerDuration').value = d.duration;
+                currentDuration = d.duration;
+                document.getElementById('timelineScrubber').max = d.duration;
+              }
+              parsedLyricsClient = parseLrcClient(d.syncedLyrics);
+              renderLyricsBox();
+              showToast('✨ Đã nạp thành công ' + parsedLyricsClient.length + ' câu hát từ LRCLIB!');
+            } else {
+              showToast('❌ ' + (json.error || 'Không tìm thấy lời'), true);
+            }
+          } catch (e) {
+            showToast('❌ Lỗi kết nối tới máy chủ lời bài hát', true);
+          }
+        };
+
+        // Lưu trực tiếp từ Editor
+        document.getElementById('btnSaveLyricsDirect').onclick = async () => {
+          const syncedLyrics = document.getElementById('taSyncedLyrics').value;
+          const duration = parseInt(document.getElementById('inpPlayerDuration').value, 10) || currentDuration;
+          const realtimeLyrics = document.getElementById('chkRealtimeLyrics').checked;
+          const loopPlayback = document.getElementById('chkLoopPlayback').checked;
+
+          try {
+            const res = await fetch('/api/lyrics/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ syncedLyrics, duration, realtimeLyrics, loopPlayback })
+            });
+            const json = await res.json();
+            if (json.success) {
+              document.getElementById('inpDuration').value = duration;
+              document.getElementById('inpSyncedLyrics').value = syncedLyrics;
+              currentDuration = duration;
+              document.getElementById('timelineScrubber').max = duration;
+              parsedLyricsClient = parseLrcClient(syncedLyrics);
+              renderLyricsBox();
+              showToast('✅ ' + json.message);
+            } else {
+              showToast('❌ Lỗi lưu lời bài hát', true);
+            }
+          } catch (e) {
+            showToast('❌ Không thể lưu', true);
+          }
+        };
+
+        // Xóa lời
+        document.getElementById('btnClearLyrics').onclick = () => {
+          if (confirm('Bạn có chắc muốn xóa lời bài hát này?')) {
+            document.getElementById('taSyncedLyrics').value = '';
+            document.getElementById('inpSyncedLyrics').value = '';
+            parsedLyricsClient = [];
+            renderLyricsBox();
+            document.getElementById('btnSaveLyricsDirect').click();
+          }
+        };
+
+        // Khi toggle các tùy chọn đồng bộ
+        document.getElementById('chkRealtimeLyrics').onchange = (e) => {
+          document.getElementById('inpRealtimeLyrics').checked = e.target.checked;
+          fetch('/api/lyrics/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ realtimeLyrics: e.target.checked })
+          }).then(() => showToast('Đã ' + (e.target.checked ? 'BẬT' : 'TẮT') + ' đồng bộ lời lên Discord'));
+        };
+        document.getElementById('chkLoopPlayback').onchange = (e) => {
+          document.getElementById('inpLoopPlayback').checked = e.target.checked;
+          fetch('/api/lyrics/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ loopPlayback: e.target.checked })
+          }).then(() => showToast('Đã ' + (e.target.checked ? 'BẬT' : 'TẮT') + ' lặp lại 24/7'));
+        };
+
+        // Khởi tạo lời bài hát khi trang nạp
+        const initialLyrics = ${JSON.stringify(rpcConfig.syncedLyrics || '')};
+        parsedLyricsClient = parseLrcClient(initialLyrics);
+        document.getElementById('taSyncedLyrics').value = initialLyrics;
+        renderLyricsBox();
+
         window.onload = () => {
           renderPresetOptions();
           const lastApplied = localStorage.getItem('discord_widget_last_applied');
@@ -1305,22 +2149,19 @@ setInterval(() => {
   }
 }, 10 * 60 * 1000).unref();
 
-const BIND_HOST = process.env.ORCHESTRATOR ? '127.0.0.1' : '0.0.0.0';
-
-app.listen(PORT, BIND_HOST, async () => {
-  addLog(`[Web Server] Đang lắng nghe trên ${BIND_HOST}:${PORT}`);
+app.listen(PORT, async () => {
+  addLog(`[Web Server] Đang lắng nghe trên cổng ${PORT}`);
   addLog(`[Bảo mật] SYNC_KEY hiện tại là: ${SYNC_KEY}`);
 
   // Nạp cấu hình bài hát lưu trên Cloud trước khi kết nối Discord
   await syncConfigFromCloud();
 
-  const rawToken = process.env.USER_TOKEN || process.env.TOKEN_USER || process.env.TOKEN_WIDGET || process.env.WIDGET_TOKEN || loadWorkingToken();
-  const startupToken = sanitizeToken(rawToken);
+  const startupToken = loadWorkingToken() || process.env.DISCORD_TOKEN;
   if (startupToken) {
     connectWithToken(startupToken).catch((err) => {
-      addLog(`[Khởi động] Không thể kết nối với Token: ${err.message}.`);
+      addLog(`[Khởi động] Token không hợp lệ (${err.message}). Vui lòng cập nhật Token mới.`);
     });
   } else {
-    addLog('[Thông báo] Đang chờ cấu hình USER_TOKEN trong Render Environment hoặc qua Tampermonkey...');
+    addLog('[Thông báo] Đang chờ Token...');
   }
 });

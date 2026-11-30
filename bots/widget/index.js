@@ -449,8 +449,51 @@ function safelyDestroyClient(clientInstance) {
   }
 }
 
+let playbackPaused = false;
+let pausedElapsedSec = 0;
+let lastPcSyncAt = 0;
+let lastPcSyncSource = '';
+const sseClients = new Set();
+
+function notifyDashboardClients(event = 'sync') {
+  if (sseClients.size === 0) return;
+  const now = Date.now();
+  const { duration, songElapsed } = syncPlaybackWindow(now);
+  const data = JSON.stringify({
+    event,
+    serverNow: now,
+    name: rpcConfig.name,
+    details: rpcConfig.details,
+    duration,
+    elapsed: songElapsed,
+    playbackPaused,
+    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
+    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
+    spotifyTrackId: rpcConfig.spotifyTrackId || '',
+    previewImage: rpcConfig.previewImage || '',
+    largeImage: rpcConfig.largeImage || '',
+    spotifyImage: rpcConfig.spotifyImage || '',
+    widget2Image: rpcConfig.widget2Image || '',
+    syncedLyrics: rpcConfig.syncedLyrics || '',
+    recentTracks: rpcConfig.recentTracks || [],
+    pcSyncConnected: (now - lastPcSyncAt) < 12000,
+    pcSyncSource: lastPcSyncSource
+  });
+  for (const res of sseClients) {
+    try {
+      res.write(`data: ${data}\n\n`);
+    } catch (e) {
+      sseClients.delete(res);
+    }
+  }
+}
+
 function syncPlaybackWindow(now = Date.now()) {
   const duration = Math.max(1, Number(rpcConfig.duration) || 217);
+  if (playbackPaused) {
+    const clamped = Math.max(0, Math.min(duration, pausedElapsedSec));
+    return { now, duration, songElapsed: clamped };
+  }
   let songElapsed = Math.max(0, (now - playbackStartTime) / 1000);
   if (songElapsed >= duration) {
     if (rpcConfig.loopPlayback !== false) {
@@ -648,7 +691,7 @@ function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
   const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
   const idleFallbackMs = isTextTimerLayout ? 8000 : 45000;
 
-  if (rpcConfig.realtimeLyrics === false || !parsedLyrics || parsedLyrics.length === 0) {
+  if (rpcConfig.realtimeLyrics === false || playbackPaused || !parsedLyrics || parsedLyrics.length === 0) {
     return idleFallbackMs;
   }
 
@@ -721,13 +764,15 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
     const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
     const albumPart = rpcConfig.albumName || rpcConfig.largeText || '';
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
-    const lyricText = resolveLyricText(activeLine, rawArtist);
+    const lyricText = playbackPaused
+      ? `⏸️ ${resolveLyricText(activeLine, rawArtist).replace(/^🎤\s*/, '')}`
+      : resolveLyricText(activeLine, rawArtist);
     const layout = rpcConfig.profileLayout || 'dual_2w3';
 
     const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
     const signature = isTextTimerLayout
-      ? `${layout}|${songTitle}|${lyricText}|${accTime}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}`
-      : `${layout}|${songTitle}|${lyricText}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.widget2Image || ''}`;
+      ? `${layout}|${songTitle}|${lyricText}|${accTime}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}`
+      : `${layout}|${songTitle}|${lyricText}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.widget2Image || ''}`;
 
     const keepaliveDue = (now - lastBroadcastAt) >= 45000;
     if (!force && signature === lastBroadcastSignature && !keepaliveDue) {
@@ -1055,14 +1100,17 @@ async function parseMusicUrl(inputUrl) {
   };
 }
 
-function applyResolvedTrack(updates, logLabel = 'Track') {
-  playbackStartTime = Date.now();
+function applyResolvedTrack(updates, logLabel = 'Track', customPlaybackStartMs = null) {
+  playbackPaused = false;
+  pausedElapsedSec = 0;
+  playbackStartTime = typeof customPlaybackStartMs === 'number' ? customPlaybackStartMs : Date.now();
   pushRecentTrack({ ...rpcConfig, ...updates });
   saveRpcConfig(updates);
   addLog(`[${logLabel}] Đã chuyển sang "${updates.name}" (${updates.details || ''}) | Spotify ID: ${updates.spotifyTrackId || 'N/A'} | Lời: ${parsedLyrics.length} dòng`);
   if (currentClient && currentClient.user) {
     applyRPC(currentClient, { force: true, reason: logLabel });
   }
+  notifyDashboardClients('track_change');
 }
 
 // API tự động nhận diện bài hát từ Link
@@ -1303,11 +1351,196 @@ app.post('/api/lyrics/seek', (req, res) => {
     return res.status(400).json({ success: false, error: 'Thời gian seek không hợp lệ' });
   }
 
+  playbackPaused = false;
+  pausedElapsedSec = seekTime;
   playbackStartTime = Date.now() - Math.round(seekTime * 1000);
   if (currentClient && currentClient.user) {
     applyRPC(currentClient, { force: true, reason: 'seek' });
   }
+  notifyDashboardClients('seek');
   return res.json({ success: true, seekTime, playbackStartTime, serverNow: Date.now() });
+});
+
+// API Dong Bo Tuyet Doi Tu Spotify PC / Media Session (SMTC Bridge)
+let inFlightSyncKey = '';
+app.post('/api/spotify/sync-playback', async (req, res) => {
+  try {
+    const providedKey = req.headers['x-sync-key'] || req.body?.key || req.query?.key;
+    if (providedKey !== SYNC_KEY) {
+      return res.status(401).json({ success: false, error: 'Sai Secret Key (SYNC_KEY)' });
+    }
+
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    const artist = String(body.artist || '').trim();
+    const album = String(body.album || '').trim();
+    const positionSec = Math.max(0, Number(body.positionSec) || 0);
+    const durationSec = Math.max(0, Math.round(Number(body.durationSec) || 0));
+    const isPlaying = body.isPlaying !== false && body.isPlaying !== 'false';
+    const sourceApp = String(body.source || 'Spotify PC').trim();
+    const now = Date.now();
+
+    const wasConnected = (now - lastPcSyncAt) < 12000;
+    lastPcSyncAt = now;
+    lastPcSyncSource = sourceApp;
+
+    if (!title) {
+      if (!wasConnected) notifyDashboardClients('pc_sync_ping');
+      return res.json({ success: true, synced: false, reason: 'empty_title' });
+    }
+
+    const normSimple = (s) => cleanTitleNoise(String(s || '')).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const currentNorm = normSimple(rpcConfig.name);
+    const incomingNorm = normSimple(title);
+    const sameTrack = Boolean(currentNorm && incomingNorm && (currentNorm === incomingNorm || currentNorm.includes(incomingNorm) || incomingNorm.includes(currentNorm)));
+
+    // 1. Phat hien bai hat moi tu Spotify -> tu dong nhan dien ID, anh bia, lyric & khoa dung giay dang phat
+    if (!sameTrack) {
+      const reqKey = `${incomingNorm}|${normSimple(artist)}`;
+      if (inFlightSyncKey === reqKey) {
+        return res.json({ success: true, synced: false, pending: true });
+      }
+      inFlightSyncKey = reqKey;
+      try {
+        const cleanTitle = cleanTitleNoise(title) || title;
+        const cleanArt = cleanArtistNoise(artist);
+        const meta = await resolveSpotifyMetadata({ track: cleanTitle, artist: cleanArt, query: `${cleanTitle} ${cleanArt}`.trim() });
+        const targetTrack = (meta && (meta.found || meta.metadataFound) && meta.trackName) ? meta.trackName : cleanTitle;
+        const targetArtist = (meta && (meta.found || meta.metadataFound) && meta.artistName) ? meta.artistName : cleanArt;
+        const targetDur = durationSec || meta?.durationSec || 217;
+
+        let syncedLyrics = '';
+        try {
+          const lrc = await fetchSyncedLyrics(targetTrack, targetArtist, targetDur);
+          if (lrc && lrc.syncedLyrics) syncedLyrics = lrc.syncedLyrics;
+        } catch (e) {}
+
+        const activeLayout = rpcConfig.profileLayout || 'dual_2w3';
+        const cover = meta?.spotifyImage || meta?.previewImage || rpcConfig.largeImage || '';
+        const updates = {
+          rpcMode: activeLayout === 'spotify_clean' && meta?.found ? 'spotify' : 'custom',
+          profileLayout: activeLayout,
+          type: 'LISTENING',
+          name: targetTrack,
+          details: targetArtist,
+          albumName: meta?.albumName || album || '',
+          state: '🎵 ♪ ♫ ♪',
+          spotifyTrackId: meta?.trackId || '',
+          spotifyAlbumId: meta?.albumId || '',
+          spotifyArtistIds: meta?.artistIds || [],
+          spotifyImage: meta?.spotifyImage || '',
+          largeImage: cover,
+          largeText: meta?.albumName || album || targetTrack,
+          previewImage: meta?.previewImage || '',
+          duration: targetDur,
+          syncedLyrics,
+          realtimeLyrics: Boolean(syncedLyrics),
+          button1Label: meta?.spotifyUrl ? 'Nghe trên Spotify' : '',
+          button1Url: meta?.spotifyUrl || '',
+          startTimestamp: rpcConfig.startTimestamp || 1794022288011
+        };
+
+        const customStartMs = Date.now() - Math.round(positionSec * 1000);
+        applyResolvedTrack(updates, 'PC-Spotify', customStartMs);
+        if (!isPlaying) {
+          playbackPaused = true;
+          pausedElapsedSec = positionSec;
+          if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'pc_pause' });
+          notifyDashboardClients('pc_pause');
+        }
+        return res.json({ success: true, action: 'track_switched', name: updates.name, elapsed: positionSec, isPlaying });
+      } finally {
+        inFlightSyncKey = '';
+      }
+    }
+
+    // 2. Cung bai hat: dong bo Play/Pause va do lech Timeline (> 0.45s)
+    let changed = false;
+    let action = 'in_sync';
+
+    if (!isPlaying) {
+      if (!playbackPaused || Math.abs(pausedElapsedSec - positionSec) > 0.6) {
+        playbackPaused = true;
+        pausedElapsedSec = positionSec;
+        playbackStartTime = now - Math.round(positionSec * 1000);
+        changed = true;
+        action = 'paused';
+      }
+    } else {
+      const wasPaused = playbackPaused;
+      const currentPosMs = now - playbackStartTime;
+      const targetPosMs = Math.round(positionSec * 1000);
+      const driftMs = Math.abs(currentPosMs - targetPosMs);
+
+      if (wasPaused || driftMs > 450) {
+        playbackPaused = false;
+        pausedElapsedSec = positionSec;
+        playbackStartTime = now - targetPosMs;
+        changed = true;
+        action = wasPaused ? 'resumed' : 'realigned';
+      }
+    }
+
+    if (changed) {
+      if (currentClient && currentClient.user) {
+        applyRPC(currentClient, { force: true, reason: `pc_${action}` });
+      }
+      notifyDashboardClients(`pc_${action}`);
+    } else if (!wasConnected) {
+      notifyDashboardClients('pc_sync_ping');
+    }
+
+    return res.json({
+      success: true,
+      action,
+      name: rpcConfig.name,
+      elapsed: syncPlaybackWindow(now).songElapsed,
+      playbackPaused
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Stream SSE realtime cho Dashboard (cap nhat ngay lap tuc khi Spotify tua / doi bai / pause)
+app.get('/api/lyrics/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  sseClients.add(res);
+  const now = Date.now();
+  const { duration, songElapsed } = syncPlaybackWindow(now);
+  res.write(`data: ${JSON.stringify({
+    event: 'hello',
+    serverNow: now,
+    name: rpcConfig.name,
+    details: rpcConfig.details,
+    duration,
+    elapsed: songElapsed,
+    playbackPaused,
+    lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35),
+    profileLayout: rpcConfig.profileLayout || 'dual_2w3',
+    spotifyTrackId: rpcConfig.spotifyTrackId || '',
+    previewImage: rpcConfig.previewImage || '',
+    largeImage: rpcConfig.largeImage || '',
+    spotifyImage: rpcConfig.spotifyImage || '',
+    widget2Image: rpcConfig.widget2Image || '',
+    syncedLyrics: rpcConfig.syncedLyrics || '',
+    recentTracks: rpcConfig.recentTracks || [],
+    pcSyncConnected: (now - lastPcSyncAt) < 12000,
+    pcSyncSource: lastPcSyncSource
+  })}\n\n`);
+
+  const hb = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch (e) {}
+  }, 25000).unref();
+
+  req.on('close', () => {
+    clearInterval(hb);
+    sseClients.delete(res);
+  });
 });
 
 // API tìm kiếm lời bài hát tự động theo tên bài & ca sĩ
@@ -1342,6 +1575,7 @@ app.post('/api/lyrics/update', (req, res) => {
   if (currentClient && currentClient.user) {
     applyRPC(currentClient, { force: true, reason: 'lyrics_update' });
   }
+  notifyDashboardClients('lyrics_update');
   return res.json({
     success: true,
     message: 'Đã cập nhật Lời & Đồng bộ!',
@@ -1366,6 +1600,9 @@ app.get('/api/lyrics/live', (req, res) => {
     spotifyTrackId: rpcConfig.spotifyTrackId || '',
     duration,
     elapsed: songElapsed,
+    playbackPaused,
+    pcSyncConnected: (now - lastPcSyncAt) < 12000,
+    pcSyncSource: lastPcSyncSource,
     playbackStartTime,
     startTimestamp: rpcConfig.startTimestamp,
     accumulatedTime: formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011),
@@ -2009,7 +2246,8 @@ app.get('/', (req, res) => {
           <div class="title">
             🎮 Bảng Điều Khiển Discord Widget
           </div>
-          <div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span id="pcSyncBadge" class="badge badge-wait" style="font-size:12px;">⚪ Spotify PC Sync: Đang chờ</span>
             ${botStatus.isLoggedIn 
               ? '<span class="badge badge-live">● Đang phát: ' + botStatus.userTag + '</span>' 
               : '<span class="badge badge-wait">⏳ Đang chờ Token...</span>'}
@@ -2974,6 +3212,8 @@ app.get('/', (req, res) => {
         // --- REAL-TIME TIMELINE & KARAOKE LYRICS ENGINE (CLIENT-SIDE) ---
         let currentDuration = parseInt("${rpcConfig.duration || 217}", 10);
         let startTimestampClient = "${playbackStartTime || Date.now()}";
+        let playbackPausedClient = false;
+        let pausedElapsedClient = 0;
         let parsedLyricsClient = [];
         let isScrubbing = false;
         let lastActiveLyricIdx = -1;
@@ -3049,10 +3289,10 @@ app.get('/', (req, res) => {
           const now = Date.now();
           const start = parseInt(startTimestampClient, 10) || now;
           const duration = currentDuration || 370;
-          let elapsed = (now - start) / 1000;
+          let elapsed = playbackPausedClient ? pausedElapsedClient : (now - start) / 1000;
 
           // Xử lý Loop bài hát
-          if (elapsed >= duration && document.getElementById('chkLoopPlayback').checked) {
+          if (!playbackPausedClient && elapsed >= duration && document.getElementById('chkLoopPlayback').checked) {
             startTimestampClient = now;
             elapsed = 0;
           }
@@ -3239,6 +3479,49 @@ app.get('/', (req, res) => {
 
         let lyricOffsetClient = Number(${Number(rpcConfig.lyricOffsetSec ?? 0.35)});
 
+        function updatePcSyncBadge(connected, source, paused) {
+          const el = document.getElementById('pcSyncBadge');
+          if (!el) return;
+          if (connected) {
+            el.className = 'badge badge-live';
+            el.innerText = (paused ? '⏸️ ' : '🟢 ') + (source || 'Spotify PC') + (paused ? ' (Tạm dừng)' : ' (Đang đồng bộ)');
+          } else {
+            el.className = 'badge badge-wait';
+            el.innerText = '⚪ Spotify PC Sync: Chờ bridge PC';
+          }
+        }
+
+        function applyRemoteSyncState(live, rttMs = 0) {
+          if (!live) return;
+          updatePcSyncBadge(Boolean(live.pcSyncConnected), live.pcSyncSource, Boolean(live.playbackPaused));
+          playbackPausedClient = Boolean(live.playbackPaused);
+          if (typeof live.elapsed === 'number') {
+            pausedElapsedClient = live.elapsed;
+            if (!playbackPausedClient) {
+              startTimestampClient = Date.now() - Math.round((live.elapsed + rttMs / 2000) * 1000);
+            }
+          }
+          if (live.duration) {
+            currentDuration = parseInt(live.duration, 10) || currentDuration;
+            document.getElementById('timelineScrubber').max = currentDuration;
+          }
+          if (typeof live.lyricOffsetSec === 'number') {
+            lyricOffsetClient = live.lyricOffsetSec;
+            const badge = document.getElementById('lyricOffsetBadge');
+            if (badge) badge.innerText = 'Bù trễ Discord: ' + (lyricOffsetClient >= 0 ? '+' : '') + lyricOffsetClient.toFixed(2) + 's';
+          }
+          if (Array.isArray(live.recentTracks)) {
+            recentTracksClient = live.recentTracks;
+          }
+          if (live.name && (live.name !== document.getElementById('inpName').value || (live.syncedLyrics !== undefined && live.syncedLyrics !== document.getElementById('inpSyncedLyrics').value))) {
+            fillFormWithPreset(live, live.previewImage);
+            const songTitleEl = document.getElementById('playerSongInfo');
+            if (songTitleEl) songTitleEl.innerText = live.name;
+          } else {
+            renderRecentTracks();
+          }
+        }
+
         async function syncFromServerLive() {
           try {
             const t0 = Date.now();
@@ -3246,18 +3529,20 @@ app.get('/', (req, res) => {
             if (!res.ok) return;
             const live = await res.json();
             const rtt = Date.now() - t0;
-            if (typeof live.elapsed === 'number') {
-              startTimestampClient = Date.now() - Math.round((live.elapsed + rtt / 2000) * 1000);
-            }
-            if (live.duration) {
-              currentDuration = parseInt(live.duration, 10) || currentDuration;
-              document.getElementById('timelineScrubber').max = currentDuration;
-            }
-            if (typeof live.lyricOffsetSec === 'number') {
-              lyricOffsetClient = live.lyricOffsetSec;
-              const badge = document.getElementById('lyricOffsetBadge');
-              if (badge) badge.innerText = 'Bù trễ Discord: ' + (lyricOffsetClient >= 0 ? '+' : '') + lyricOffsetClient.toFixed(2) + 's';
-            }
+            applyRemoteSyncState(live, rtt);
+          } catch (e) {}
+        }
+
+        function connectLiveSse() {
+          try {
+            if (!window.EventSource) return;
+            const es = new EventSource('/api/lyrics/stream');
+            es.onmessage = (ev) => {
+              try {
+                const payload = JSON.parse(ev.data);
+                applyRemoteSyncState(payload, 20);
+              } catch (err) {}
+            };
           } catch (e) {}
         }
 
@@ -3288,6 +3573,7 @@ app.get('/', (req, res) => {
           renderRecentTracks();
           updateLivePreview();
           syncFromServerLive();
+          connectLiveSse();
         };
       </script>
     </body>

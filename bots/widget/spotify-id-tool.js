@@ -59,13 +59,14 @@ async function main() {
 
     const updated = {
       ...existing,
-      rpcMode: 'spotify',
-      profileLayout: existing.profileLayout || 'dual',
+      rpcMode: existing.rpcMode || 'custom',
+      profileLayout: existing.profileLayout || 'single_4line',
+      platformName: existing.platformName || 'YouTube Music',
       type: 'LISTENING',
       name: result.trackName,
       details: result.artistName || existing.details,
       albumName: result.albumName || existing.albumName || '',
-      state: result.albumName || result.artistName || 'Spotify',
+      state: '🎵 ♪ ♫ ♪',
       spotifyTrackId: result.trackId,
       spotifyAlbumId: result.albumId || '',
       spotifyArtistIds: result.artistIds || [],

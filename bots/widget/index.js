@@ -73,6 +73,7 @@ const defaultRpcConfig = {
   syncedLyrics: '',
   realtimeLyrics: true,
   loopPlayback: true,
+  mergeShortLyrics: true,
   lyricOffsetSec: 0.35,
   largeImage: 'spotify:ab67616d0000b2734199ac448b383a22482bd097',
   largeText: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
@@ -122,6 +123,7 @@ function normalizePresetObject(raw = {}) {
     syncedLyrics: raw.syncedLyrics !== undefined ? String(raw.syncedLyrics) : '',
     realtimeLyrics: raw.realtimeLyrics !== false && raw.realtimeLyrics !== 'false',
     loopPlayback: raw.loopPlayback !== false && raw.loopPlayback !== 'false',
+    mergeShortLyrics: raw.mergeShortLyrics !== false && raw.mergeShortLyrics !== 'false',
     lyricOffsetSec: !isNaN(rawOffset) ? Math.max(-10, Math.min(10, Math.round(rawOffset * 100) / 100)) : 0.35
   };
 }
@@ -323,8 +325,8 @@ function formatAccumulatedTime(startMs) {
 let playbackStartTime = Date.now();
 
 // Lấy dòng lời bài hát đang phát tại thời điểm hiện tại (kèm index để hẹn giờ kế tiếp chính xác)
-function getCurrentLyricEntry(songElapsedSec = null) {
-  if (!parsedLyrics || parsedLyrics.length === 0) return { index: -1, line: null };
+function getCurrentLyricEntry(songElapsedSec = null, sourceLyrics = parsedLyrics) {
+  if (!sourceLyrics || sourceLyrics.length === 0) return { index: -1, line: null };
   const now = Date.now();
   let elapsedSec = songElapsedSec !== null ? songElapsedSec : Math.max(0, (now - playbackStartTime) / 1000);
   const duration = rpcConfig.duration || 217;
@@ -333,19 +335,76 @@ function getCurrentLyricEntry(songElapsedSec = null) {
     elapsedSec = elapsedSec % duration;
   }
 
-  for (let i = parsedLyrics.length - 1; i >= 0; i--) {
-    if (elapsedSec >= parsedLyrics[i].time) {
-      return { index: i, line: parsedLyrics[i] };
+  for (let i = sourceLyrics.length - 1; i >= 0; i--) {
+    if (elapsedSec >= sourceLyrics[i].time) {
+      return { index: i, line: sourceLyrics[i] };
     }
   }
   return { index: -1, line: null };
 }
 
-function getCurrentLyricLine(songElapsedSec = null) {
-  return getCurrentLyricEntry(songElapsedSec).line;
+function getCurrentLyricLine(songElapsedSec = null, sourceLyrics = parsedLyrics) {
+  return getCurrentLyricEntry(songElapsedSec, sourceLyrics).line;
+}
+
+function isInstrumentalLineText(text) {
+  if (!text || !String(text).trim()) return true;
+  const trimmed = String(text).trim();
+  if (/^(?:🎵\s*)?\[Nhạc/i.test(trimmed)) return true;
+  const stripped = trimmed.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F♪♫⏸▶•\s]+/gu, '');
+  return stripped.length === 0;
+}
+
+// Tu dong gop cac cau lyric ngan lien tiep (< 4.05s) khi day len Discord de tranh Discord gop/nuot mat cau do rate limit 5/20s
+function buildRpcGroupedLyrics(lines, enabled = true) {
+  if (!lines || lines.length === 0) return [];
+  if (!enabled) return lines.map(l => ({ time: l.time, text: l.text }));
+
+  const MIN_HOLD_SEC = 4.05;
+  const MAX_CHARS = 92;
+  const MAX_LINES = 3;
+  const grouped = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const startItem = lines[i];
+    if (isInstrumentalLineText(startItem.text)) {
+      grouped.push({ time: startItem.time, text: startItem.text });
+      i++;
+      continue;
+    }
+
+    let combined = String(startItem.text).trim();
+    let count = 1;
+    let j = i + 1;
+
+    while (j < lines.length && count < MAX_LINES) {
+      const nextItem = lines[j];
+      if (isInstrumentalLineText(nextItem.text)) break;
+      if ((nextItem.time - startItem.time) >= MIN_HOLD_SEC) break;
+
+      const candidate = `${combined} / ${String(nextItem.text).trim()}`;
+      if (candidate.length > MAX_CHARS) break;
+
+      combined = candidate;
+      count++;
+      j++;
+    }
+
+    grouped.push({ time: startItem.time, text: combined });
+    i = j;
+  }
+
+  return grouped;
 }
 
 let parsedLyrics = [];
+let rpcLyrics = [];
+
+function rebuildLyricsCache() {
+  parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+  rpcLyrics = buildRpcGroupedLyrics(parsedLyrics, rpcConfig.mergeShortLyrics !== false);
+}
 
 let hasLocalConfig = false;
 let rpcConfig = { ...defaultRpcConfig };
@@ -358,7 +417,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     }
   } catch (e) {}
 }
-parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+rebuildLyricsCache();
 
 async function syncConfigFromCloud() {
   if (hasLocalConfig) {
@@ -371,7 +430,7 @@ async function syncConfigFromCloud() {
         if (json && json.data && json.data.name) {
           rpcConfig = { ...defaultRpcConfig, ...json.data };
           if (!rpcConfig.startTimestamp) rpcConfig.startTimestamp = 1794022288011;
-          parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+          rebuildLyricsCache();
           addLog(`[Cloud Sync] Đã khôi phục bài hát từ Cloud: "${rpcConfig.name}"`);
         }
       }
@@ -402,7 +461,7 @@ async function syncConfigFromCloud() {
       const lrc = await fetchSyncedLyrics(rpcConfig.name, rpcConfig.details, rpcConfig.duration);
       if (lrc && lrc.syncedLyrics) {
         rpcConfig.syncedLyrics = lrc.syncedLyrics;
-        parsedLyrics = parseLrc(rpcConfig.syncedLyrics);
+        rebuildLyricsCache();
         addLog(`[Auto-Lyrics] Đã tự nạp ${parsedLyrics.length} dòng lời bài hát từ LRCLIB`);
       }
     } catch (err) {}
@@ -448,8 +507,8 @@ function saveRpcConfig(newCfg) {
   rpcConfig = { ...rpcConfig, ...newCfg };
   if (!rpcConfig.startTimestamp) rpcConfig.startTimestamp = 1794022288011;
   if (!Array.isArray(rpcConfig.recentTracks)) rpcConfig.recentTracks = [];
-  if (rpcConfig.syncedLyrics !== undefined) {
-    parsedLyrics = parseLrc(rpcConfig.syncedLyrics || '');
+  if (rpcConfig.syncedLyrics !== undefined || newCfg.mergeShortLyrics !== undefined) {
+    rebuildLyricsCache();
   }
   try {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(rpcConfig, null, 2));
@@ -620,10 +679,12 @@ function buildLiveSyncPayload(event = 'sync', now = Date.now(), includeFullLyric
     nextSyncInMs: scheduledSyncAt > now ? scheduledSyncAt - now : 0,
     realtimeLyrics: rpcConfig.realtimeLyrics !== false,
     loopPlayback: rpcConfig.loopPlayback !== false,
+    mergeShortLyrics: rpcConfig.mergeShortLyrics !== false,
+    rpcLyricsCount: rpcLyrics.length,
     recentTracks: rpcConfig.recentTracks || [],
     pcSyncConnected: (now - lastPcSyncAt) < 12000,
     pcSyncSource: lastPcSyncSource,
-    ...(includeFullLyrics ? { currentLine, parsedLyrics } : {})
+    ...(includeFullLyrics ? { currentLine, parsedLyrics, rpcLyrics } : {})
   };
 }
 
@@ -865,22 +926,23 @@ function pruneRpcWindow(now = Date.now()) {
 function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
   const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
   const idleFallbackMs = isTextTimerLayout ? 8000 : 90000;
+  const activeLyrics = rpcLyrics.length > 0 ? rpcLyrics : parsedLyrics;
 
-  if (rpcConfig.realtimeLyrics === false || playbackPaused || !parsedLyrics || parsedLyrics.length === 0) {
+  if (rpcConfig.realtimeLyrics === false || playbackPaused || !activeLyrics || activeLyrics.length === 0) {
     return idleFallbackMs;
   }
 
   const shiftedElapsed = duration > 0
     ? (((songElapsed + syncOffsetSec) % duration) + duration) % duration
     : songElapsed + syncOffsetSec;
-  const currentEntry = getCurrentLyricEntry(shiftedElapsed);
-  const curTime = currentEntry.index >= 0 ? parsedLyrics[currentEntry.index].time : -1;
+  const currentEntry = getCurrentLyricEntry(shiftedElapsed, activeLyrics);
+  const curTime = currentEntry.index >= 0 ? activeLyrics[currentEntry.index].time : -1;
 
-  // Chon dung cau ke tiep theo index (bo qua cac moc trung lap <= +50ms thay vi vung mu +0.03s lam nhay coc cau)
+  // Chon dung cum lyric ke tiep theo index
   let nextLine = null;
-  for (let i = currentEntry.index + 1; i < parsedLyrics.length; i++) {
-    if (parsedLyrics[i].time > Math.max(shiftedElapsed, curTime + 0.05)) {
-      nextLine = parsedLyrics[i];
+  for (let i = currentEntry.index + 1; i < activeLyrics.length; i++) {
+    if (activeLyrics[i].time > Math.max(shiftedElapsed, curTime + 0.05)) {
+      nextLine = activeLyrics[i];
       break;
     }
   }
@@ -889,7 +951,7 @@ function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
   if (nextLine) {
     deltaSec = nextLine.time - shiftedElapsed;
   } else if (rpcConfig.loopPlayback !== false) {
-    deltaSec = (duration - shiftedElapsed) + (parsedLyrics[0]?.time || 0);
+    deltaSec = (duration - shiftedElapsed) + (activeLyrics[0]?.time || 0);
   } else {
     return idleFallbackMs;
   }
@@ -939,7 +1001,7 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
     const lyricCursor = duration > 0
       ? (((songElapsed + syncOffsetSec) % duration) + duration) % duration
       : songElapsed + syncOffsetSec;
-    const activeLine = getCurrentLyricLine(lyricCursor);
+    const activeLine = getCurrentLyricLine(lyricCursor, rpcLyrics.length > 0 ? rpcLyrics : parsedLyrics);
     const songTitle = rpcConfig.name || 'Ex Nihilo';
     const platformTitle = (rpcConfig.platformName && rpcConfig.platformName.trim()) || 'Spotify';
     const rawArtist = rpcConfig.details && rpcConfig.details.trim() ? rpcConfig.details.trim().split('•')[0].trim() : 'Music';
@@ -1756,12 +1818,13 @@ app.post('/api/lyrics/search', async (req, res) => {
 
 // API cập nhật lời bài hát và thời lượng trực tiếp
 app.post('/api/lyrics/update', (req, res) => {
-  const { syncedLyrics, duration, realtimeLyrics, loopPlayback, lyricOffsetSec } = req.body;
+  const { syncedLyrics, duration, realtimeLyrics, loopPlayback, mergeShortLyrics, lyricOffsetSec } = req.body;
   const updates = {};
   if (syncedLyrics !== undefined) updates.syncedLyrics = syncedLyrics;
   if (duration !== undefined) updates.duration = parseInt(duration, 10) || 0;
   if (realtimeLyrics !== undefined) updates.realtimeLyrics = realtimeLyrics === true || realtimeLyrics === 'true';
   if (loopPlayback !== undefined) updates.loopPlayback = loopPlayback === true || loopPlayback === 'true';
+  if (mergeShortLyrics !== undefined) updates.mergeShortLyrics = mergeShortLyrics === true || mergeShortLyrics === 'true';
   if (lyricOffsetSec !== undefined && !isNaN(parseFloat(lyricOffsetSec))) {
     updates.lyricOffsetSec = Math.max(-10, Math.min(10, Math.round(parseFloat(lyricOffsetSec) * 100) / 100));
   }
@@ -1775,6 +1838,8 @@ app.post('/api/lyrics/update', (req, res) => {
     success: true,
     message: 'Đã cập nhật Lời & Đồng bộ!',
     linesCount: parsedLyrics.length,
+    rpcLinesCount: rpcLyrics.length,
+    mergeShortLyrics: rpcConfig.mergeShortLyrics !== false,
     lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35)
   });
 });
@@ -1902,6 +1967,7 @@ app.post('/api/update-config', async (req, res) => {
     syncedLyrics: req.body.syncedLyrics !== undefined ? req.body.syncedLyrics : rpcConfig.syncedLyrics,
     realtimeLyrics: req.body.realtimeLyrics !== undefined ? (req.body.realtimeLyrics === 'true' || req.body.realtimeLyrics === true) : rpcConfig.realtimeLyrics,
     loopPlayback: req.body.loopPlayback !== undefined ? (req.body.loopPlayback === 'true' || req.body.loopPlayback === true) : rpcConfig.loopPlayback,
+    mergeShortLyrics: req.body.mergeShortLyrics !== undefined ? (req.body.mergeShortLyrics === 'true' || req.body.mergeShortLyrics === true) : rpcConfig.mergeShortLyrics,
     lyricOffsetSec: req.body.lyricOffsetSec !== undefined && !isNaN(parseFloat(req.body.lyricOffsetSec))
       ? Math.max(-10, Math.min(10, Math.round(parseFloat(req.body.lyricOffsetSec) * 100) / 100))
       : rpcConfig.lyricOffsetSec,
@@ -2618,6 +2684,10 @@ app.get('/', (req, res) => {
                 <input type="checkbox" id="chkLoopPlayback" ${rpcConfig.loopPlayback !== false ? 'checked' : ''} />
                 🔁 Lặp lại 24/7
               </label>
+              <label class="toggle-label" title="Tự động ghép các câu hát ngắn sát nhau (< 4s) trên Discord để không bị Discord bỏ sót câu">
+                <input type="checkbox" id="chkMergeShortLyrics" ${rpcConfig.mergeShortLyrics !== false ? 'checked' : ''} />
+                🧩 Gộp câu ngắn Discord
+              </label>
             </div>
           </div>
 
@@ -2841,6 +2911,10 @@ app.get('/', (req, res) => {
                     <input type="checkbox" id="inpLoopPlayback" name="loopPlayback" value="true" ${rpcConfig.loopPlayback !== false ? 'checked' : ''} style="width: auto; vertical-align: middle;" />
                     Lặp lại 24/7
                   </label>
+                  <label style="cursor: pointer; font-size: 13px;">
+                    <input type="checkbox" id="inpMergeShortLyrics" name="mergeShortLyrics" value="true" ${rpcConfig.mergeShortLyrics !== false ? 'checked' : ''} style="width: auto; vertical-align: middle;" />
+                    Gộp câu ngắn Discord
+                  </label>
                 </div>
               </div>
             </div>
@@ -2905,6 +2979,7 @@ app.get('/', (req, res) => {
             syncedLyrics: d.syncedLyrics !== undefined ? String(d.syncedLyrics) : '',
             realtimeLyrics: d.realtimeLyrics !== false && d.realtimeLyrics !== 'false',
             loopPlayback: d.loopPlayback !== false && d.loopPlayback !== 'false',
+            mergeShortLyrics: d.mergeShortLyrics !== false && d.mergeShortLyrics !== 'false',
             lyricOffsetSec: !isNaN(off) ? Math.max(-10, Math.min(10, Math.round(off * 100) / 100)) : 0.35
           };
         }
@@ -2977,6 +3052,7 @@ app.get('/', (req, res) => {
             syncedLyrics: lrcText,
             realtimeLyrics: document.getElementById('inpRealtimeLyrics').checked,
             loopPlayback: document.getElementById('inpLoopPlayback').checked,
+            mergeShortLyrics: document.getElementById('inpMergeShortLyrics').checked,
             lyricOffsetSec: typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35
           });
         }
@@ -3057,10 +3133,13 @@ app.get('/', (req, res) => {
           }
           const rtEnabled = data.realtimeLyrics !== false && data.realtimeLyrics !== 'false';
           const loopEnabled = data.loopPlayback !== false && data.loopPlayback !== 'false';
+          const mergeEnabled = data.mergeShortLyrics !== false && data.mergeShortLyrics !== 'false';
           document.getElementById('inpRealtimeLyrics').checked = rtEnabled;
           document.getElementById('chkRealtimeLyrics').checked = rtEnabled;
           document.getElementById('inpLoopPlayback').checked = loopEnabled;
           document.getElementById('chkLoopPlayback').checked = loopEnabled;
+          document.getElementById('inpMergeShortLyrics').checked = mergeEnabled;
+          document.getElementById('chkMergeShortLyrics').checked = mergeEnabled;
           if (typeof data.lyricOffsetSec === 'number' && !isNaN(data.lyricOffsetSec)) {
             lyricOffsetClient = data.lyricOffsetSec;
             const badge = document.getElementById('lyricOffsetBadge');
@@ -3559,6 +3638,7 @@ app.get('/', (req, res) => {
           data.syncedLyrics = document.getElementById('inpSyncedLyrics').value || document.getElementById('taSyncedLyrics').value || '';
           data.realtimeLyrics = document.getElementById('inpRealtimeLyrics').checked;
           data.loopPlayback = document.getElementById('inpLoopPlayback').checked;
+          data.mergeShortLyrics = document.getElementById('inpMergeShortLyrics').checked;
           data.lyricOffsetSec = typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35;
           data.previewImage = resolvePreviewImage(data.largeImage || data.spotifyImage);
 
@@ -3830,12 +3910,13 @@ app.get('/', (req, res) => {
           const duration = parseInt(document.getElementById('inpPlayerDuration').value, 10) || currentDuration;
           const realtimeLyrics = document.getElementById('chkRealtimeLyrics').checked;
           const loopPlayback = document.getElementById('chkLoopPlayback').checked;
+          const mergeShortLyrics = document.getElementById('chkMergeShortLyrics').checked;
 
           try {
             const res = await fetch('/api/lyrics/update', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ syncedLyrics, duration, realtimeLyrics, loopPlayback })
+              body: JSON.stringify({ syncedLyrics, duration, realtimeLyrics, loopPlayback, mergeShortLyrics })
             });
             const json = await res.json();
             if (json.success) {
@@ -3881,6 +3962,14 @@ app.get('/', (req, res) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ loopPlayback: e.target.checked })
           }).then(() => showToast('Đã ' + (e.target.checked ? 'BẬT' : 'TẮT') + ' lặp lại 24/7'));
+        };
+        document.getElementById('chkMergeShortLyrics').onchange = (e) => {
+          document.getElementById('inpMergeShortLyrics').checked = e.target.checked;
+          fetch('/api/lyrics/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mergeShortLyrics: e.target.checked })
+          }).then(r => r.json()).then((j) => showToast('Đã ' + (e.target.checked ? 'BẬT' : 'TẮT') + ' gộp câu ngắn (' + (j.rpcLinesCount || 0) + ' cụm Discord)')).catch(() => {});
         };
 
         // Khởi tạo lời bài hát khi trang nạp

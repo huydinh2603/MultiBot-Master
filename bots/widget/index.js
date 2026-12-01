@@ -719,6 +719,78 @@ function syncPlaybackWindow(now = Date.now()) {
 }
 
 const NO_LYRIC_NOTES = '♪♪♪';
+const externalAssetCache = new Map();
+const externalAssetPending = new Map();
+
+function formatResolvedExternalPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  if (rawPath.startsWith('mp:')) return rawPath;
+  if (rawPath.startsWith('external/')) return `mp:${rawPath}`;
+  return `mp:external/${rawPath}`;
+}
+
+function isDirectDiscordAsset(img) {
+  if (!img || typeof img !== 'string') return false;
+  const s = img.trim();
+  if (!s) return false;
+  if (/^[0-9]{17,19}$/.test(s)) return true;
+  if (['mp:', 'youtube:', 'spotify:', 'twitch:', 'external/'].some(p => s.startsWith(p))) return true;
+  if (/^https?:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(s)) return true;
+  return false;
+}
+
+function fetchExternalWithFallback(client, appId, img) {
+  const primaryApp = (appId && String(appId).trim()) || '1538109455907033128';
+  const fallbackApp = (defaultRpcConfig.applicationId || '1538109455907033128').trim();
+  return RichPresence.getExternal(client, primaryApp, img).catch(err => {
+    if (primaryApp !== fallbackApp) {
+      return RichPresence.getExternal(client, fallbackApp, img);
+    }
+    throw err;
+  });
+}
+
+function resolveRpcImageSync(client, applicationId, rawImg) {
+  if (!rawImg || typeof rawImg !== 'string') return '';
+  const img = rawImg.trim();
+  if (!img) return '';
+  if (isDirectDiscordAsset(img)) return img;
+  if (!/^https?:\/\//i.test(img)) return img;
+
+  const appKey = (applicationId && String(applicationId).trim()) || '1538109455907033128';
+  const cacheKey = `${appKey}|${img}`;
+  if (externalAssetCache.has(cacheKey)) return externalAssetCache.get(cacheKey);
+  if (externalAssetCache.has(`global|${img}`)) return externalAssetCache.get(`global|${img}`);
+
+  if (client && client.token && client.api && !externalAssetPending.has(cacheKey)) {
+    const p = fetchExternalWithFallback(client, appKey, img)
+      .then(list => {
+        const assetPath = Array.isArray(list) && list[0]?.external_asset_path
+          ? formatResolvedExternalPath(list[0].external_asset_path)
+          : '';
+        if (assetPath) {
+          externalAssetCache.set(cacheKey, assetPath);
+          externalAssetCache.set(`global|${img}`, assetPath);
+          addLog(`[External Asset] Đã chuyển ảnh bìa Discord: ${assetPath.slice(0, 56)}...`);
+          if (currentClient && currentClient.user) {
+            applyRPC(currentClient, { force: true, reason: 'external_asset_ready' });
+          }
+        } else {
+          externalAssetCache.set(cacheKey, '');
+          setTimeout(() => externalAssetCache.delete(cacheKey), 60000).unref();
+        }
+      })
+      .catch(err => {
+        addLog(`[External Asset] Lỗi tải ảnh ngoài (${err.message}): ${img.slice(0, 60)}`);
+        setTimeout(() => externalAssetCache.delete(cacheKey), 60000).unref();
+      })
+      .finally(() => {
+        externalAssetPending.delete(cacheKey);
+      });
+    externalAssetPending.set(cacheKey, p);
+  }
+  return '';
+}
 
 function resolveLyricText(activeLine, rawArtist) {
   if (rpcConfig.realtimeLyrics !== false && parsedLyrics.length > 0) {
@@ -773,9 +845,10 @@ function buildSpotifyActivity(client, { songTitle, rawArtist, albumPart, stateTe
 
   const coverImg = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
     (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
-  if (coverImg) {
+  const resolvedCover = resolveRpcImageSync(client, rpcConfig.applicationId || '1538109455907033128', coverImg);
+  if (resolvedCover) {
     try {
-      spotify.setAssetsLargeImage(coverImg);
+      spotify.setAssetsLargeImage(resolvedCover);
     } catch (imgErr) {
       addLog(`[Cảnh báo Spotify Image]: ${imgErr.message}`);
     }
@@ -810,22 +883,27 @@ function buildListeningRichPresence(client, { headerName, detailsText, stateText
     rpc.setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
   }
 
+  const appId = rpcConfig.applicationId || '1538109455907033128';
   const img = (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
     (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
-  if (img) {
+  const resolvedImg = resolveRpcImageSync(client, appId, img);
+  if (resolvedImg) {
     try {
-      rpc.setAssetsLargeImage(img);
+      rpc.setAssetsLargeImage(resolvedImg);
       if (largeTextStr) rpc.setAssetsLargeText(largeTextStr.substring(0, 128));
     } catch (imgErr) {}
   }
 
   if (rpcConfig.smallImage && rpcConfig.smallImage.trim()) {
-    try {
-      rpc.setAssetsSmallImage(rpcConfig.smallImage.trim());
-      if (rpcConfig.smallText && rpcConfig.smallText.trim()) {
-        rpc.setAssetsSmallText(rpcConfig.smallText.trim().substring(0, 128));
-      }
-    } catch (smErr) {}
+    const resolvedSmall = resolveRpcImageSync(client, appId, rpcConfig.smallImage.trim());
+    if (resolvedSmall) {
+      try {
+        rpc.setAssetsSmallImage(resolvedSmall);
+        if (rpcConfig.smallText && rpcConfig.smallText.trim()) {
+          rpc.setAssetsSmallText(rpcConfig.smallText.trim().substring(0, 128));
+        }
+      } catch (smErr) {}
+    }
   }
 
   rpc.status_display_type = typeof statusDisplayType === 'number' ? statusDisplayType : 2;
@@ -853,9 +931,10 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     .setStartTimestamp(trackStartMs)
     .setEndTimestamp(trackEndMs);
 
-  if (coverImg) {
+  const resolvedW1Img = resolveRpcImageSync(client, appId, coverImg);
+  if (resolvedW1Img) {
     try {
-      w1.setAssetsLargeImage(coverImg);
+      w1.setAssetsLargeImage(resolvedW1Img);
       const tooltip = rawArtist || albumPart || '';
       if (tooltip) w1.setAssetsLargeText(tooltip.substring(0, 128));
     } catch (e) {}
@@ -871,8 +950,9 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
 
   const w2Bg = (rpcConfig.widget2Image && rpcConfig.widget2Image.trim()) || coverImg;
-  if (w2Bg) {
-    try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
+  const resolvedW2Img = resolveRpcImageSync(client, w2AppId, w2Bg);
+  if (resolvedW2Img) {
+    try { w2.setAssetsLargeImage(resolvedW2Img); } catch (e) {}
   }
   w2.status_display_type = 2;
   w2.createdTimestamp = rpcConfig.startTimestamp || 1794022288011;
@@ -901,8 +981,9 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
     .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
 
   const w2Bg = (rpcConfig.widget2Image && rpcConfig.widget2Image.trim()) || coverImg;
-  if (w2Bg) {
-    try { w2.setAssetsLargeImage(w2Bg); } catch (e) {}
+  const resolvedW2Img = resolveRpcImageSync(client, appId, w2Bg);
+  if (resolvedW2Img) {
+    try { w2.setAssetsLargeImage(resolvedW2Img); } catch (e) {}
   }
   w2.status_display_type = 2;
   w2.createdTimestamp = rpcConfig.startTimestamp || 1794022288011;
@@ -1018,8 +1099,8 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
 
     const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
     const signature = isTextTimerLayout
-      ? `${layout}|${songTitle}|${lyricText}|${accTime}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}`
-      : `${layout}|${songTitle}|${lyricText}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.widget2Image || ''}`;
+      ? `${layout}|${songTitle}|${lyricText}|${accTime}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.largeImage || ''}`
+      : `${layout}|${songTitle}|${lyricText}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.largeImage || ''}|${rpcConfig.widget2Image || ''}`;
 
     const keepaliveIntervalMs = isTextTimerLayout ? 45000 : 90000;
     const keepaliveDue = (now - lastBroadcastAt) >= keepaliveIntervalMs;

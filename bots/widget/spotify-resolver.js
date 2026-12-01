@@ -6,7 +6,7 @@
 
 const RESOLVE_CACHE = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const UNWANTED_VARIANT_WORDS = ['nightcore', 'slowed', 'reverb', 'sped up', 'karaoke', 'instrumental', '8d audio', 'bass boosted', 'acoustic', 'remix', 'cover'];
+const UNWANTED_VARIANT_WORDS = ['nightcore', 'slowed', 'reverb', 'sped up', 'karaoke', 'instrumental', 'accompaniment', '8d audio', 'bass boosted', 'acoustic', 'remix', 'cover'];
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 7000) {
   const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
@@ -440,12 +440,14 @@ async function searchViaStatsFm(candidates, { expectedDurationSec = 0, rawQuery 
 
 function pickBestCanonicalMatch(rows, rawQuery) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
+  const qLower = String(rawQuery || '').toLowerCase();
   const qNorm = normalizeText(rawQuery);
   const qTokens = qNorm.split(' ').filter(t => t.length >= 2);
   let best = null;
-  let bestPts = 0;
+  let bestPts = -999;
 
   for (const row of rows) {
+    const rawT = String(row.track || '').toLowerCase();
     const tNorm = normalizeText(row.track);
     const aNorm = normalizeText(row.artist);
     if (!tNorm) continue;
@@ -453,6 +455,11 @@ function pickBestCanonicalMatch(rows, rawQuery) {
     for (const tok of qTokens) {
       if (tNorm.includes(tok)) pts += 3;
       if (aNorm.includes(tok)) pts += 2;
+    }
+    for (const bad of UNWANTED_VARIANT_WORDS) {
+      if (rawT.includes(bad) && !qLower.includes(bad)) {
+        pts -= 8;
+      }
     }
     if (pts > bestPts) {
       bestPts = pts;

@@ -322,9 +322,9 @@ function formatAccumulatedTime(startMs) {
 
 let playbackStartTime = Date.now();
 
-// Lấy dòng lời bài hát đang phát tại thời điểm hiện tại (theo tiến trình bài hát)
-function getCurrentLyricLine(songElapsedSec = null) {
-  if (!parsedLyrics || parsedLyrics.length === 0) return null;
+// Lấy dòng lời bài hát đang phát tại thời điểm hiện tại (kèm index để hẹn giờ kế tiếp chính xác)
+function getCurrentLyricEntry(songElapsedSec = null) {
+  if (!parsedLyrics || parsedLyrics.length === 0) return { index: -1, line: null };
   const now = Date.now();
   let elapsedSec = songElapsedSec !== null ? songElapsedSec : Math.max(0, (now - playbackStartTime) / 1000);
   const duration = rpcConfig.duration || 217;
@@ -333,14 +333,16 @@ function getCurrentLyricLine(songElapsedSec = null) {
     elapsedSec = elapsedSec % duration;
   }
 
-  let active = null;
   for (let i = parsedLyrics.length - 1; i >= 0; i--) {
     if (elapsedSec >= parsedLyrics[i].time) {
-      active = parsedLyrics[i];
-      break;
+      return { index: i, line: parsedLyrics[i] };
     }
   }
-  return active;
+  return { index: -1, line: null };
+}
+
+function getCurrentLyricLine(songElapsedSec = null) {
+  return getCurrentLyricEntry(songElapsedSec).line;
 }
 
 let parsedLyrics = [];
@@ -567,9 +569,10 @@ async function syncDiscordClockOffset() {
       const discordMidMs = new Date(dateStr).getTime() + 500;
       const localMidMs = Math.round((t0 + t1) / 2);
       const offset = discordMidMs - localMidMs;
-      if (Math.abs(offset) > 1500) {
-        discordServerClockOffsetMs = offset;
-        addLog(`[Clock Sync] Phát hiện lệch đồng hồ hệ thống ${offset > 0 ? '+' : ''}${(offset / 1000).toFixed(2)}s so với Discord UTC -> Đã tự động bù!`);
+      const targetOffset = Math.abs(offset) > 1500 ? offset : 0;
+      if (Math.abs(targetOffset - discordServerClockOffsetMs) > 600) {
+        discordServerClockOffsetMs = targetOffset;
+        addLog(`[Clock Sync] Cân chỉnh lệch đồng hồ hệ thống ${targetOffset > 0 ? '+' : ''}${(targetOffset / 1000).toFixed(2)}s so với Discord UTC!`);
         if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'clock_sync' });
       }
     }
@@ -845,7 +848,7 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
   return [w1, w2];
 }
 
-const DISCORD_RL_WINDOW_MS = 20500;
+const DISCORD_RL_WINDOW_MS = 20200;
 const recentRpcBroadcasts = [];
 let nextRpcSyncTimer = null;
 let lastBroadcastSignature = '';
@@ -861,17 +864,22 @@ function pruneRpcWindow(now = Date.now()) {
 
 function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
   const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
-  const idleFallbackMs = isTextTimerLayout ? 8000 : 45000;
+  const idleFallbackMs = isTextTimerLayout ? 8000 : 90000;
 
   if (rpcConfig.realtimeLyrics === false || playbackPaused || !parsedLyrics || parsedLyrics.length === 0) {
     return idleFallbackMs;
   }
 
-  const shiftedElapsed = (songElapsed + syncOffsetSec) % duration;
-  const normalizedElapsed = shiftedElapsed < 0 ? shiftedElapsed + duration : shiftedElapsed;
+  const shiftedElapsed = duration > 0
+    ? (((songElapsed + syncOffsetSec) % duration) + duration) % duration
+    : songElapsed + syncOffsetSec;
+  const currentEntry = getCurrentLyricEntry(shiftedElapsed);
+  const curTime = currentEntry.index >= 0 ? parsedLyrics[currentEntry.index].time : -1;
+
+  // Chon dung cau ke tiep theo index (bo qua cac moc trung lap <= +50ms thay vi vung mu +0.03s lam nhay coc cau)
   let nextLine = null;
-  for (let i = 0; i < parsedLyrics.length; i++) {
-    if (parsedLyrics[i].time > normalizedElapsed + 0.03) {
+  for (let i = currentEntry.index + 1; i < parsedLyrics.length; i++) {
+    if (parsedLyrics[i].time > Math.max(shiftedElapsed, curTime + 0.05)) {
       nextLine = parsedLyrics[i];
       break;
     }
@@ -879,14 +887,15 @@ function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
 
   let deltaSec;
   if (nextLine) {
-    deltaSec = nextLine.time - normalizedElapsed;
+    deltaSec = nextLine.time - shiftedElapsed;
   } else if (rpcConfig.loopPlayback !== false) {
-    deltaSec = (duration - normalizedElapsed) + (parsedLyrics[0]?.time || 0);
+    deltaSec = (duration - shiftedElapsed) + (parsedLyrics[0]?.time || 0);
   } else {
     return idleFallbackMs;
   }
 
-  let delayMs = Math.max(60, Math.round(deltaSec * 1000));
+  // Cong +40ms dem de setTimeout khong bao gio thuc day som 1-30ms truoc moc LRC
+  let delayMs = Math.max(50, Math.round(deltaSec * 1000) + 40);
   if (isTextTimerLayout && delayMs > 8000) delayMs = 8000;
   return delayMs;
 }
@@ -949,19 +958,29 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
       ? `${layout}|${songTitle}|${lyricText}|${accTime}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}`
       : `${layout}|${songTitle}|${lyricText}|${playbackPaused}|${Math.floor(playbackStartTime)}|${rpcConfig.spotifyTrackId || ''}|${rpcConfig.widget2Image || ''}`;
 
-    const keepaliveDue = (now - lastBroadcastAt) >= 45000;
+    const keepaliveIntervalMs = isTextTimerLayout ? 45000 : 90000;
+    const keepaliveDue = (now - lastBroadcastAt) >= keepaliveIntervalMs;
     if (!force && signature === lastBroadcastSignature && !keepaliveDue) {
       scheduleNextRpcSync();
       return false;
     }
 
-    // Cua so truot Discord Gateway OP 3 (toi da 5 lan / 20.5s; nhuong 1 slot cho thao tac thu cong khi auto)
+    // Cua so truot Discord Gateway OP 3: mo du 5 slot / 20.2s + dieu tiet nhip thong minh tranh can burst dot ngot
     pruneRpcWindow(now);
-    const maxSlots = force ? 5 : 4;
+    const maxSlots = 5;
     if (recentRpcBroadcasts.length >= maxSlots) {
-      const waitMs = (recentRpcBroadcasts[0] + DISCORD_RL_WINDOW_MS + 60) - now;
-      scheduleNextRpcSync(Math.max(120, waitMs));
+      const waitMs = (recentRpcBroadcasts[0] + DISCORD_RL_WINDOW_MS + 40) - now;
+      scheduleNextRpcSync(Math.max(80, waitMs));
       return false;
+    }
+    // Khi da dung >= 4/5 slot trong cua so 20.2s, giu khoang cach toi thieu 1.6s cho luot cuoi (tru thao tac force)
+    if (!force && recentRpcBroadcasts.length >= 4 && lastBroadcastAt > 0) {
+      const sinceLastMs = now - lastBroadcastAt;
+      if (sinceLastMs < 1600) {
+        const untilSlotFree = (recentRpcBroadcasts[0] + DISCORD_RL_WINDOW_MS + 40) - now;
+        scheduleNextRpcSync(Math.min(1600 - sinceLastMs, Math.max(80, untilSlotFree)));
+        return false;
+      }
     }
 
     recentRpcBroadcasts.push(now);
@@ -1566,16 +1585,20 @@ app.post('/api/spotify/sync-playback', async (req, res) => {
     lastPcSyncSource = sourceApp;
 
     // Neu nhan duoc clientSentAt tu Windows PC -> tinh chinh xac tung mili-giay do lech dong ho Android vs PC/Discord
+    let clockSkewChanged = false;
     if (body.clientSentAt && Number(body.clientSentAt) > 1700000000000) {
       const measuredSkew = Number(body.clientSentAt) - now;
       if (Math.abs(measuredSkew) > 1200 && Math.abs(measuredSkew - discordServerClockOffsetMs) > 600) {
         discordServerClockOffsetMs = measuredSkew;
+        clockSkewChanged = true;
         addLog(`[Clock Sync] Cân chỉnh lệch đồng hồ Termux vs PC: ${(measuredSkew / 1000).toFixed(2)}s`);
-        if (currentClient && currentClient.user) applyRPC(currentClient, { force: true, reason: 'pc_clock_skew' });
       }
     }
 
     if (!title) {
+      if (clockSkewChanged && currentClient && currentClient.user) {
+        applyRPC(currentClient, { force: true, reason: 'pc_clock_skew' });
+      }
       if (!wasConnected) notifyDashboardClients('pc_sync_ping');
       return res.json({ success: true, synced: false, reason: 'empty_title' });
     }
@@ -1672,11 +1695,11 @@ app.post('/api/spotify/sync-playback', async (req, res) => {
       }
     }
 
-    if (changed) {
+    if (changed || clockSkewChanged) {
       if (currentClient && currentClient.user) {
-        applyRPC(currentClient, { force: true, reason: `pc_${action}` });
+        applyRPC(currentClient, { force: true, reason: changed ? `pc_${action}` : 'pc_clock_skew' });
       }
-      notifyDashboardClients(`pc_${action}`);
+      if (changed) notifyDashboardClients(`pc_${action}`);
     } else if (!wasConnected) {
       notifyDashboardClients('pc_sync_ping');
     }

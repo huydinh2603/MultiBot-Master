@@ -62,7 +62,7 @@ const defaultRpcConfig = {
   name: 'Ex Nihilo',
   details: 'HOYO-MiX, MIREI',
   albumName: 'Honkai: Star Rail - Let There Be Laughter (Part 3)',
-  state: '🎵 ♪ ♫ ♪',
+  state: '♪♪♪',
   showTimestamp: true,
   startTimestamp: 1794022288011,
   duration: 217,
@@ -104,7 +104,7 @@ function normalizePresetObject(raw = {}) {
     name: raw.name || '',
     details: raw.details !== undefined ? String(raw.details) : '',
     albumName: raw.albumName !== undefined ? String(raw.albumName) : '',
-    state: raw.state !== undefined ? String(raw.state) : '🎵 ♪ ♫ ♪',
+    state: raw.state !== undefined ? String(raw.state) : '♪♪♪',
     showTimestamp: raw.showTimestamp !== false && raw.showTimestamp !== 'false',
     spotifyTrackId: raw.spotifyTrackId !== undefined ? String(raw.spotifyTrackId).trim() : '',
     spotifyAlbumId: raw.spotifyAlbumId !== undefined ? String(raw.spotifyAlbumId).trim() : '',
@@ -718,17 +718,19 @@ function syncPlaybackWindow(now = Date.now()) {
   return { now, duration, songElapsed };
 }
 
+const NO_LYRIC_NOTES = '♪♪♪';
+
 function resolveLyricText(activeLine, rawArtist) {
   if (rpcConfig.realtimeLyrics !== false && parsedLyrics.length > 0) {
     if (activeLine && activeLine.text) {
-      if (/^🎵\s*\[Nhạc/i.test(activeLine.text)) return '🎵 ♪ ♫ ♪';
+      if (isInstrumentalLineText(activeLine.text)) return NO_LYRIC_NOTES;
       return activeLine.text.startsWith('🎵') ? activeLine.text : `🎤 ${activeLine.text}`;
     }
-    return '🎵 ♪ ♫ ♪';
+    return NO_LYRIC_NOTES;
   }
-  return rpcConfig.state && rpcConfig.state.trim() && !/\[Nhạc/i.test(rpcConfig.state)
+  return rpcConfig.state && rpcConfig.state.trim() && !isInstrumentalLineText(rpcConfig.state)
     ? rpcConfig.state.trim()
-    : '🎵 ♪ ♫ ♪';
+    : NO_LYRIC_NOTES;
 }
 
 function stripPureLyricIcons(text) {
@@ -739,20 +741,19 @@ function stripPureLyricIcons(text) {
     .trim();
 }
 
-function resolvePureLyricText(activeLine, fallbackTitle = 'Music') {
-  const cleanFallback = stripPureLyricIcons(fallbackTitle) || String(fallbackTitle || 'Music').trim();
+function resolvePureLyricText(activeLine) {
   if (rpcConfig.realtimeLyrics !== false && parsedLyrics.length > 0) {
-    if (activeLine && activeLine.text && !/^🎵?\s*\[Nhạc/i.test(activeLine.text)) {
+    if (activeLine && activeLine.text && !isInstrumentalLineText(activeLine.text)) {
       const cleaned = stripPureLyricIcons(activeLine.text);
       if (cleaned) return cleaned;
     }
-    return cleanFallback;
+    return NO_LYRIC_NOTES;
   }
-  if (rpcConfig.state && rpcConfig.state.trim() && !/\[Nhạc/i.test(rpcConfig.state)) {
+  if (rpcConfig.state && rpcConfig.state.trim() && !isInstrumentalLineText(rpcConfig.state)) {
     const cleanedState = stripPureLyricIcons(rpcConfig.state);
     if (cleanedState) return cleanedState;
   }
-  return cleanFallback;
+  return NO_LYRIC_NOTES;
 }
 
 function buildSpotifyActivity(client, { songTitle, rawArtist, albumPart, stateText, duration }) {
@@ -782,7 +783,7 @@ function buildSpotifyActivity(client, { songTitle, rawArtist, albumPart, stateTe
 
   // Details CHỈ giữ tên bài hát sạch để Thẻ tên (Ảnh 2) hiển thị duy nhất: 🎵 Ex Nihilo
   spotify.setDetails(String(songTitle || 'Music').substring(0, 128));
-  spotify.setState(String(stateText || rawArtist || '🎵 ♪ ♫ ♪').substring(0, 128));
+  spotify.setState(String(stateText || rawArtist || '♪♪♪').substring(0, 128));
 
   const largeTextStr = albumPart && albumPart !== songTitle ? `${rawArtist} • ${albumPart}` : rawArtist;
   spotify.setAssetsLargeText(largeTextStr.substring(0, 128));
@@ -848,7 +849,7 @@ function buildDual2w3Activities(client, { songTitle, platformTitle, rawArtist, a
     .setType('LISTENING')
     .setName(String(platformTitle || 'Spotify').substring(0, 128))
     .setDetails(String(songTitle || 'Music').substring(0, 128))
-    .setState(String(lyricText || (nametagLyricMode ? songTitle : '🎵 ♪ ♫ ♪') || 'Music').substring(0, 128))
+    .setState(String(lyricText || NO_LYRIC_NOTES).substring(0, 128))
     .setStartTimestamp(trackStartMs)
     .setEndTimestamp(trackEndMs);
 
@@ -885,7 +886,7 @@ function buildDual2w2Activities(client, { songTitle, rawArtist, albumPart, lyric
   const appId = (rpcConfig.applicationId && rpcConfig.applicationId.trim()) || '1538109455907033128';
 
   const w1 = buildSpotifyActivity(client, {
-    songTitle: lyricText || '🎵 ♪ ♫ ♪',
+    songTitle: lyricText || '♪♪♪',
     rawArtist,
     albumPart,
     stateText: songTitle,
@@ -1010,7 +1011,7 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
     const layout = rpcConfig.profileLayout || 'dual_2w3';
     const isNametagLyric = layout === 'dual_2w3_lyric';
     const lyricText = isNametagLyric
-      ? resolvePureLyricText(activeLine, songTitle)
+      ? resolvePureLyricText(activeLine)
       : (playbackPaused
         ? `⏸️ ${resolveLyricText(activeLine, rawArtist).replace(/^🎤\s*/, '')}`
         : resolveLyricText(activeLine, rawArtist));
@@ -1335,7 +1336,7 @@ async function parseMusicUrl(inputUrl) {
     name: songName || fullTitle,
     details: artist,
     albumName: albumName || spMeta.albumName || '',
-    state: '🎵 ♪ ♫ ♪',
+    state: '♪♪♪',
     spotifyTrackId: spMeta.trackId || '',
     spotifyAlbumId: spMeta.albumId || '',
     spotifyArtistIds: spMeta.artistIds || [],
@@ -1425,7 +1426,7 @@ app.post('/api/spotify/resolve', async (req, res) => {
         name: meta.trackName,
         details: meta.artistName || rpcConfig.details,
         albumName: meta.albumName || '',
-        state: '🎵 ♪ ♫ ♪',
+        state: '♪♪♪',
         spotifyTrackId: meta.trackId || '',
         spotifyAlbumId: meta.albumId || '',
         spotifyArtistIds: meta.artistIds || [],
@@ -1505,7 +1506,7 @@ app.post('/api/quick-switch', async (req, res) => {
       name: trackData.name,
       details: trackData.details || '',
       albumName: trackData.albumName || '',
-      state: trackData.state || '🎵 ♪ ♫ ♪',
+      state: trackData.state || '♪♪♪',
       spotifyTrackId: trackData.spotifyTrackId || '',
       spotifyAlbumId: trackData.spotifyAlbumId || '',
       spotifyArtistIds: Array.isArray(trackData.spotifyArtistIds) ? trackData.spotifyArtistIds : String(trackData.spotifyArtistIds || '').split(',').map(s => s.trim()).filter(Boolean),
@@ -1700,7 +1701,7 @@ app.post('/api/spotify/sync-playback', async (req, res) => {
           name: targetTrack,
           details: targetArtist,
           albumName: meta?.albumName || album || '',
-          state: '🎵 ♪ ♫ ♪',
+          state: '♪♪♪',
           spotifyTrackId: meta?.trackId || '',
           spotifyAlbumId: meta?.albumId || '',
           spotifyArtistIds: meta?.artistIds || [],
@@ -2582,7 +2583,7 @@ app.get('/', (req, res) => {
               <div id="pvType" class="preview-type">${rpcConfig.profileLayout === 'spotify_clean' ? '🟢 Listening to Spotify' : 'Listening to ' + (rpcConfig.platformName || 'Spotify')}</div>
               <div id="pvName" class="preview-name">${rpcConfig.name}</div>
               <div id="pvDetails" class="preview-details">${rpcConfig.details || ''}</div>
-              <div id="pvState" class="preview-state">🎵 ♪ ♫ ♪</div>
+              <div id="pvState" class="preview-state">♪♪♪</div>
               <div id="pvTimeline" class="pv-timeline-container">
                 <span id="pvTimeElapsed" class="pv-time">0:00</span>
                 <div class="pv-progress-bar"><div id="pvProgressFill" class="pv-progress-fill" style="background:#ffffff;"></div></div>
@@ -2967,7 +2968,7 @@ app.get('/', (req, res) => {
             name: d.name || '',
             type: d.type || 'LISTENING',
             details: d.details || '',
-            state: d.state !== undefined ? d.state : '🎵 ♪ ♫ ♪',
+            state: d.state !== undefined ? d.state : '♪♪♪',
             largeImage: d.largeImage || '',
             largeText: d.largeText || '',
             previewImage: d.previewImage || '',
@@ -3157,9 +3158,9 @@ app.get('/', (req, res) => {
           renderRecentTracks();
         }
 
-        function cleanClientPureLyric(txt, fallback) {
+        function cleanClientPureLyric(txt) {
           const cleaned = String(txt || '').replace(/[🎤🎵🎶🎧⏸▶•♪♫]/g, ' ').replace(/\\s+/g, ' ').trim();
-          return cleaned || String(fallback || 'Tên bài hát').trim();
+          return cleaned || '♪♪♪';
         }
 
         function updateLivePreview(forcedImg) {
@@ -3181,15 +3182,14 @@ app.get('/', (req, res) => {
           const pureLyricPreview = cleanClientPureLyric(
             (typeof lastActiveLyricIdx === 'number' && lastActiveLyricIdx >= 0 && parsedLyricsClient[lastActiveLyricIdx])
               ? parsedLyricsClient[lastActiveLyricIdx].text
-              : state,
-            name
+              : state
           );
-          document.getElementById('pvName').innerText = layout === 'dual_2w2' ? (state || '🎤 Lyric...') : (name || 'Tên bài hát');
+          document.getElementById('pvName').innerText = layout === 'dual_2w2' ? (state || '♪♪♪') : (name || 'Tên bài hát');
           document.getElementById('pvDetails').innerText = isDual ? '' : details;
           document.getElementById('pvDetails').style.display = isDual ? 'none' : 'block';
           document.getElementById('pvState').innerText = layout === 'dual_2w2'
             ? (name || 'Tên bài hát')
-            : (layout === 'dual_2w3_lyric' ? pureLyricPreview : (state || '🎵 ♪ ♫ ♪'));
+            : (layout === 'dual_2w3_lyric' ? pureLyricPreview : (state || '♪♪♪'));
           document.getElementById('pvImage').src = coverSrc;
           document.getElementById('pvProgressFill').style.background = layout === 'spotify_clean' || isDual ? '#ffffff' : '#1DB954';
           const b1 = document.getElementById('pvBtn1');
@@ -3402,7 +3402,7 @@ app.get('/', (req, res) => {
                 name: d.trackName,
                 details: d.artistName,
                 albumName: d.albumName,
-                state: '🎵 ♪ ♫ ♪',
+                state: '♪♪♪',
                 spotifyTrackId: d.trackId || '',
                 spotifyAlbumId: d.albumId || '',
                 spotifyArtistIds: d.artistIds || [],
@@ -3826,7 +3826,7 @@ app.get('/', (req, res) => {
                 if (document.getElementById('chkRealtimeLyrics').checked) {
                   const activeLayout = document.getElementById('inpProfileLayout').value || 'dual_2w3';
                   if (activeLayout === 'dual_2w3_lyric') {
-                    const pureLine = cleanClientPureLyric(parsedLyricsClient[activeIdx].text, document.getElementById('inpName').value);
+                    const pureLine = cleanClientPureLyric(parsedLyricsClient[activeIdx].text);
                     document.getElementById('pvState').innerText = pureLine;
                     document.getElementById('pvNameplateText').innerText = pureLine;
                   } else {

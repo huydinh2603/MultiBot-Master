@@ -84,7 +84,49 @@ const defaultRpcConfig = {
   button2Label: '',
   button2Url: '',
   previewImage: 'https://i.scdn.co/image/ab67616d0000b2734199ac448b383a22482bd097',
+  ledPreset: 'equalizer',
+  ledType: 'PLAYING',
+  ledHeader: 'Standby',
+  ledTitle: 'LED Matrix Idle',
+  ledImage: '',
+  ledIntervalSec: 5.0,
+  ledShowW2: false,
+  autoIdleOnPause: false,
+  ledFrames: '▁ ▂ ▄ ▆ █ ▆ ▄ ▂ ▁\n▃ ▅ █ ▇ ▅ ▃ ▆ █ ▄\n▆ █ ▅ ▃ ▂ ▅ █ ▇ ▅\n▂ ▄ ▆ █ ▆ ▄ ▂ ▅ ▃',
   recentTracks: []
+};
+
+const LED_IDLE_PRESETS = {
+  equalizer: {
+    label: '🎹 Sóng Equalizer',
+    header: 'Audio Visualizer',
+    title: 'LED Spectrum Idle',
+    frames: '▁ ▂ ▄ ▆ █ ▆ ▄ ▂ ▁\n▃ ▅ █ ▇ ▅ ▃ ▆ █ ▄\n▆ █ ▅ ▃ ▂ ▅ █ ▇ ▅\n▂ ▄ ▆ █ ▆ ▄ ▂ ▅ ▃'
+  },
+  scanner: {
+    label: '📡 Thanh Quét Scanner',
+    header: 'System Standby',
+    title: 'LED Matrix Scanner',
+    frames: '[■□□□□□□□] IDLE\n[□□■□□□□□] IDLE\n[□□□□■□□□] IDLE\n[□□□□□□■□] IDLE\n[□□□□□□□■] IDLE'
+  },
+  clock_pulse: {
+    label: '🕒 Đồng Hồ LED',
+    header: 'Always-On Display',
+    title: 'Digital Clock • {DATE}',
+    frames: '◈ {TIME} │ IDLE ◈\n◇ {TIME} │ {DATE} ◇\n◈ STANDBY │ {UPTIME} ◈'
+  },
+  cyber_marquee: {
+    label: '🌆 Cyber Blink',
+    header: 'Desk Terminal',
+    title: 'Cyberpunk LED Display',
+    frames: '▸ SYSTEM IDLE ◂\n▹ ＩＤＬＥ ＭＯＤＥ ◃\n▸ AFK • {TIME} ◂\n▹ STANDBY ▓▓░ ◃'
+  },
+  notes_wave: {
+    label: '🎵 Sóng Nốt Nhạc',
+    header: 'Ambient Sound',
+    title: 'Chill Standby',
+    frames: '♪ ♪ ♪\n♫ ♪ ♫\n♪ ♫ ♪\n♫ ♫ ♫'
+  }
 };
 
 function normalizePresetObject(raw = {}) {
@@ -124,7 +166,16 @@ function normalizePresetObject(raw = {}) {
     realtimeLyrics: raw.realtimeLyrics !== false && raw.realtimeLyrics !== 'false',
     loopPlayback: raw.loopPlayback !== false && raw.loopPlayback !== 'false',
     mergeShortLyrics: raw.mergeShortLyrics !== false && raw.mergeShortLyrics !== 'false',
-    lyricOffsetSec: !isNaN(rawOffset) ? Math.max(-10, Math.min(10, Math.round(rawOffset * 100) / 100)) : 0.35
+    lyricOffsetSec: !isNaN(rawOffset) ? Math.max(-10, Math.min(10, Math.round(rawOffset * 100) / 100)) : 0.35,
+    ledPreset: raw.ledPreset || 'equalizer',
+    ledType: raw.ledType || 'PLAYING',
+    ledHeader: raw.ledHeader !== undefined ? String(raw.ledHeader) : 'Standby',
+    ledTitle: raw.ledTitle !== undefined ? String(raw.ledTitle) : 'LED Matrix Idle',
+    ledImage: raw.ledImage !== undefined ? String(raw.ledImage).trim() : '',
+    ledIntervalSec: Math.max(4.2, Math.min(60, parseFloat(raw.ledIntervalSec) || 5.0)),
+    ledShowW2: raw.ledShowW2 === true || raw.ledShowW2 === 'true',
+    autoIdleOnPause: raw.autoIdleOnPause === true || raw.autoIdleOnPause === 'true',
+    ledFrames: raw.ledFrames !== undefined ? String(raw.ledFrames) : defaultRpcConfig.ledFrames
   };
 }
 
@@ -681,6 +732,16 @@ function buildLiveSyncPayload(event = 'sync', now = Date.now(), includeFullLyric
     loopPlayback: rpcConfig.loopPlayback !== false,
     mergeShortLyrics: rpcConfig.mergeShortLyrics !== false,
     rpcLyricsCount: rpcLyrics.length,
+    ledPreset: rpcConfig.ledPreset || 'equalizer',
+    ledType: rpcConfig.ledType || 'PLAYING',
+    ledHeader: rpcConfig.ledHeader || 'Standby',
+    ledTitle: rpcConfig.ledTitle || 'LED Matrix Idle',
+    ledImage: rpcConfig.ledImage || '',
+    ledIntervalSec: Math.max(4.2, Math.min(60, parseFloat(rpcConfig.ledIntervalSec) || 5.0)),
+    ledShowW2: rpcConfig.ledShowW2 === true,
+    autoIdleOnPause: rpcConfig.autoIdleOnPause === true,
+    ledFrames: rpcConfig.ledFrames || defaultRpcConfig.ledFrames,
+    ledActive: isLedIdleActive(),
     recentTracks: rpcConfig.recentTracks || [],
     pcSyncConnected: (now - lastPcSyncAt) < 12000,
     pcSyncSource: lastPcSyncSource,
@@ -1005,7 +1066,97 @@ function pruneRpcWindow(now = Date.now()) {
   }
 }
 
+function isLedIdleActive() {
+  return rpcConfig.profileLayout === 'led_idle' || (rpcConfig.autoIdleOnPause === true && playbackPaused === true);
+}
+
+function formatLedTokens(rawText, now = Date.now()) {
+  const vnTime = new Date(now + 7 * 3600 * 1000);
+  const pad2 = (n) => (n < 10 ? '0' : '') + n;
+  const hhmm = `${pad2(vnTime.getUTCHours())}:${pad2(vnTime.getUTCMinutes())}`;
+  const hhmmss = `${hhmm}:${pad2(vnTime.getUTCSeconds())}`;
+  const ddmm = `${pad2(vnTime.getUTCDate())}/${pad2(vnTime.getUTCMonth() + 1)}`;
+  const acc = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
+  return String(rawText || '')
+    .replace(/\{TIME\}/gi, hhmm)
+    .replace(/\{SEC\}/gi, hhmmss)
+    .replace(/\{DATE\}/gi, ddmm)
+    .replace(/\{UPTIME\}/gi, acc);
+}
+
+function getLedIdleStateFrame(now = Date.now()) {
+  const rawList = String(rpcConfig.ledFrames || defaultRpcConfig.ledFrames)
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const frames = rawList.length > 0 ? rawList : ['▁ ▂ ▄ ▆ █ ▆ ▄ ▂ ▁', '▃ ▅ █ ▇ ▅ ▃ ▆ █ ▄'];
+  const intervalMs = Math.round(Math.max(4.2, Math.min(60, parseFloat(rpcConfig.ledIntervalSec) || 5.0)) * 1000);
+  const tickIdx = Math.floor(now / intervalMs) % frames.length;
+  return {
+    frameText: formatLedTokens(frames[tickIdx], now).substring(0, 128),
+    intervalMs,
+    tickIdx,
+    totalFrames: frames.length
+  };
+}
+
+function buildLedIdleActivities(client, now = Date.now()) {
+  const appId = (rpcConfig.applicationId && rpcConfig.applicationId.trim()) || '1538109455907033128';
+  let w2AppId = (rpcConfig.widget2ApplicationId && rpcConfig.widget2ApplicationId.trim()) || '463151177836658699';
+  if (w2AppId === appId) {
+    w2AppId = appId === '463151177836658699' ? '1538109455907033128' : '463151177836658699';
+  }
+  const { frameText } = getLedIdleStateFrame(now);
+  const headerName = formatLedTokens(rpcConfig.ledHeader || 'Standby', now).substring(0, 128) || 'Standby';
+  const detailsText = formatLedTokens(rpcConfig.ledTitle || 'LED Matrix Idle', now).substring(0, 128);
+  const rawImg = (rpcConfig.ledImage && rpcConfig.ledImage.trim()) ||
+    (rpcConfig.spotifyImage && rpcConfig.spotifyImage.trim()) ||
+    (rpcConfig.largeImage && rpcConfig.largeImage.trim()) || '';
+
+  const wLed = new RichPresence(client)
+    .setApplicationId(appId)
+    .setType(rpcConfig.ledType || 'PLAYING')
+    .setName(headerName)
+    .setState(frameText || '♪♪♪')
+    .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
+
+  if (detailsText) wLed.setDetails(detailsText);
+  const resolvedImg = resolveRpcImageSync(client, appId, rawImg);
+  if (resolvedImg) {
+    try {
+      wLed.setAssetsLargeImage(resolvedImg);
+      if (headerName) wLed.setAssetsLargeText(headerName);
+    } catch (e) {}
+  }
+  // status_display_type = 1 (STATE) -> Animation LED hien truc tiep o Nametag Discord!
+  wLed.status_display_type = 1;
+  wLed.createdTimestamp = Math.floor(now + discordServerClockOffsetMs);
+
+  if (rpcConfig.ledShowW2 !== true) {
+    return [wLed];
+  }
+
+  const w2 = new RichPresence(client)
+    .setApplicationId(w2AppId)
+    .setType('WATCHING')
+    .setName(detailsText || headerName)
+    .setStartTimestamp(rpcConfig.startTimestamp || 1794022288011);
+  const w2Raw = (rpcConfig.widget2Image && rpcConfig.widget2Image.trim()) || rawImg;
+  const resolvedW2 = resolveRpcImageSync(client, w2AppId, w2Raw);
+  if (resolvedW2) {
+    try { w2.setAssetsLargeImage(resolvedW2); } catch (e) {}
+  }
+  w2.status_display_type = 2;
+  w2.createdTimestamp = rpcConfig.startTimestamp || 1794022288011;
+  return [wLed, w2];
+}
+
 function getNextLyricDelayMs(songElapsed, duration, syncOffsetSec, layout) {
+  if (isLedIdleActive()) {
+    const intervalMs = Math.round(Math.max(4.2, Math.min(60, parseFloat(rpcConfig.ledIntervalSec) || 5.0)) * 1000);
+    const rem = intervalMs - (Date.now() % intervalMs);
+    return Math.max(120, rem + 45);
+  }
   const isTextTimerLayout = layout === 'spotify_clean' || layout === 'single_4line';
   const idleFallbackMs = isTextTimerLayout ? 8000 : 90000;
   const activeLyrics = rpcLyrics.length > 0 ? rpcLyrics : parsedLyrics;
@@ -1090,6 +1241,32 @@ function applyRPC(client, { force = false, reason = 'manual' } = {}) {
     const albumPart = rpcConfig.albumName || rpcConfig.largeText || '';
     const accTime = formatAccumulatedTime(rpcConfig.startTimestamp || 1794022288011);
     const layout = rpcConfig.profileLayout || 'dual_2w3';
+    const ledActive = isLedIdleActive();
+
+    if (ledActive) {
+      const { frameText, intervalMs } = getLedIdleStateFrame(now);
+      const ledSig = `led_idle|${rpcConfig.ledType}|${rpcConfig.ledHeader}|${rpcConfig.ledTitle}|${rpcConfig.ledImage}|${rpcConfig.ledShowW2}|${intervalMs}|${frameText}`;
+      const ledKeepaliveDue = (now - lastBroadcastAt) >= 90000;
+      if (!force && ledSig === lastBroadcastSignature && !ledKeepaliveDue) {
+        scheduleNextRpcSync();
+        return false;
+      }
+      pruneRpcWindow(now);
+      if (recentRpcBroadcasts.length >= 5) {
+        const waitMs = (recentRpcBroadcasts[0] + DISCORD_RL_WINDOW_MS + 40) - now;
+        scheduleNextRpcSync(Math.max(80, waitMs));
+        return false;
+      }
+      recentRpcBroadcasts.push(now);
+      lastBroadcastAt = now;
+      lastBroadcastSignature = ledSig;
+      lastSentLyricText = frameText;
+      const ledActivities = buildLedIdleActivities(client, now);
+      client.user.setPresence({ activities: ledActivities, afk: false });
+      scheduleNextRpcSync();
+      return true;
+    }
+
     const isNametagLyric = layout === 'dual_2w3_lyric';
     const lyricText = isNametagLyric
       ? resolvePureLyricText(activeLine)
@@ -1616,7 +1793,7 @@ app.post('/api/quick-switch', async (req, res) => {
 // API đổi nhanh kiểu hiển thị Widget (2W-3 / 2W-2 / Spotify Clean / Single 4-Line) và ảnh nền Widget 2
 app.post('/api/quick-layout', (req, res) => {
   const { profileLayout, platformName, widget2Image, widget2ApplicationId } = req.body || {};
-  const validLayouts = ['dual_2w3', 'dual_2w3_lyric', 'dual_2w2', 'spotify_clean', 'single_4line'];
+  const validLayouts = ['dual_2w3', 'dual_2w3_lyric', 'dual_2w2', 'spotify_clean', 'single_4line', 'led_idle'];
   const updates = {};
 
   if (profileLayout && validLayouts.includes(profileLayout)) {
@@ -1924,6 +2101,35 @@ app.post('/api/lyrics/update', (req, res) => {
     mergeShortLyrics: rpcConfig.mergeShortLyrics !== false,
     lyricOffsetSec: Number(rpcConfig.lyricOffsetSec ?? 0.35)
   });
+});
+
+// API cập nhật cấu hình hoạt ảnh LED Idle cho Nametag
+app.post('/api/idle/update', (req, res) => {
+  const b = req.body || {};
+  const updates = {};
+  if (b.ledPreset !== undefined) updates.ledPreset = String(b.ledPreset).trim() || 'equalizer';
+  if (b.ledType !== undefined) updates.ledType = String(b.ledType).trim() || 'PLAYING';
+  if (b.ledHeader !== undefined) updates.ledHeader = String(b.ledHeader);
+  if (b.ledTitle !== undefined) updates.ledTitle = String(b.ledTitle);
+  if (b.ledImage !== undefined) updates.ledImage = String(b.ledImage).trim();
+  if (b.ledIntervalSec !== undefined && !isNaN(parseFloat(b.ledIntervalSec))) {
+    updates.ledIntervalSec = Math.max(4.2, Math.min(60, Math.round(parseFloat(b.ledIntervalSec) * 10) / 10));
+  }
+  if (b.ledShowW2 !== undefined) updates.ledShowW2 = b.ledShowW2 === true || b.ledShowW2 === 'true';
+  if (b.autoIdleOnPause !== undefined) updates.autoIdleOnPause = b.autoIdleOnPause === true || b.autoIdleOnPause === 'true';
+  if (b.ledFrames !== undefined) updates.ledFrames = String(b.ledFrames);
+  if (b.activate === true || b.activate === 'true') {
+    updates.profileLayout = 'led_idle';
+    updates.rpcMode = 'custom';
+  }
+
+  saveRpcConfig(updates);
+  addLog(`[LED Idle] Đã cập nhật hoạt ảnh Nametag (Nhịp ${rpcConfig.ledIntervalSec || 5}s, Active=${isLedIdleActive()})`);
+  if (currentClient && currentClient.user) {
+    applyRPC(currentClient, { force: true, reason: 'led_idle_update' });
+  }
+  notifyDashboardClients('led_idle_update');
+  return res.json({ success: true, message: 'Đã cập nhật LED Animation lên Nametag!', rpcConfig });
 });
 
 // API lấy trạng thái tiến trình và lời bài hát thời gian thực (Live Timeline & Lyrics)
@@ -2691,6 +2897,7 @@ app.get('/', (req, res) => {
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'dual_2w2' ? 'active' : ''}" data-layout="dual_2w2" onclick="switchQuickLayout('dual_2w2')">🟢 2W-2 · SpotifyRPC + 555h</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'spotify_clean' ? 'active' : ''}" data-layout="spotify_clean" onclick="switchQuickLayout('spotify_clean')">🎧 Spotify Clean (1 Thẻ)</button>
             <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'single_4line' ? 'active' : ''}" data-layout="single_4line" onclick="switchQuickLayout('single_4line')">🎵 Single 4-Line (1 Thẻ)</button>
+            <button type="button" class="layout-pill ${rpcConfig.profileLayout === 'led_idle' ? 'active' : ''}" data-layout="led_idle" onclick="switchQuickLayout('led_idle')">📺 LED Idle (Nametag)</button>
           </div>
 
           <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
@@ -2823,6 +3030,75 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
+        <!-- XƯỞNG HOẠT ẢNH LED IDLE CHO NAMETAG DISCORD -->
+        <div class="card" style="border: 1px solid #00f0ff; background: linear-gradient(145deg, rgba(0, 240, 255, 0.06), rgba(88, 101, 242, 0.05));">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <h3 style="margin: 0; color: #00e5ff;">📺 Hoạt Ảnh LED Idle Trên Nametag Discord</h3>
+            <label style="cursor:pointer; font-size:12px; color:#dbdee1; margin:0; text-transform:none;">
+              <input type="checkbox" id="chkAutoIdleOnPause" ${rpcConfig.autoIdleOnPause === true ? 'checked' : ''} style="width:auto; vertical-align:middle; margin-right:5px;" />
+              💤 Tự chuyển sang LED Idle khi Spotify Pause
+            </label>
+          </div>
+          <p style="color: var(--text-muted); font-size: 13px; margin-top: 0;">
+            Chạy hoạt ảnh chuỗi LED trực tiếp lên <b>Thẻ tên (Nametag)</b> qua <code>status_display_type = 1</code>. Nhịp tối thiểu <code>4.2s/khung</code> để luân chuyển mượt 24/7 mà không bị Discord nuốt frame. Hỗ trợ biến động: <code>{TIME}</code>, <code>{DATE}</code>, <code>{UPTIME}</code>.
+          </p>
+
+          <div class="layout-pills" style="margin-top: 8px; margin-bottom: 12px;">
+            <button type="button" class="layout-pill ${rpcConfig.ledPreset === 'equalizer' ? 'active' : ''}" data-led-preset="equalizer" onclick="selectLedPreset('equalizer')">🎹 Sóng Equalizer</button>
+            <button type="button" class="layout-pill ${rpcConfig.ledPreset === 'scanner' ? 'active' : ''}" data-led-preset="scanner" onclick="selectLedPreset('scanner')">📡 Thanh Quét Scanner</button>
+            <button type="button" class="layout-pill ${rpcConfig.ledPreset === 'clock_pulse' ? 'active' : ''}" data-led-preset="clock_pulse" onclick="selectLedPreset('clock_pulse')">🕒 Đồng Hồ LED ({TIME})</button>
+            <button type="button" class="layout-pill ${rpcConfig.ledPreset === 'cyber_marquee' ? 'active' : ''}" data-led-preset="cyber_marquee" onclick="selectLedPreset('cyber_marquee')">🌆 Cyber Blink</button>
+            <button type="button" class="layout-pill ${rpcConfig.ledPreset === 'notes_wave' ? 'active' : ''}" data-led-preset="notes_wave" onclick="selectLedPreset('notes_wave')">🎵 Sóng Nốt Nhạc</button>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label>Kiểu Hoạt Động LED (Icon Nametag):</label>
+              <select id="inpLedType">
+                <option value="PLAYING" ${(rpcConfig.ledType || 'PLAYING') === 'PLAYING' ? 'selected' : ''}>🎮 PLAYING (Chơi game)</option>
+                <option value="LISTENING" ${rpcConfig.ledType === 'LISTENING' ? 'selected' : ''}>🎧 LISTENING (Nốt nhạc xanh)</option>
+                <option value="WATCHING" ${rpcConfig.ledType === 'WATCHING' ? 'selected' : ''}>📺 WATCHING (Màn hình xanh)</option>
+                <option value="COMPETING" ${rpcConfig.ledType === 'COMPETING' ? 'selected' : ''}>🏆 COMPETING (Cúp)</option>
+              </select>
+            </div>
+            <div>
+              <label>Tốc Độ Đổi Khung (giây/frame, tối thiểu 4.2s):</label>
+              <input type="number" id="inpLedIntervalSec" min="4.2" max="60" step="0.1" value="${Math.max(4.2, parseFloat(rpcConfig.ledIntervalSec) || 5.0)}" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label>Tên Ứng Dụng LED (Header):</label>
+              <input type="text" id="inpLedHeader" placeholder="VD: Standby / Always-On LED" value="${rpcConfig.ledHeader || 'Standby'}" />
+            </div>
+            <div>
+              <label>Tiêu Đề Trong Profile Card:</label>
+              <input type="text" id="inpLedTitle" placeholder="VD: LED Matrix Idle" value="${rpcConfig.ledTitle || 'LED Matrix Idle'}" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label>Ảnh Nền / GIF LED Riêng (URL ngoài hoặc asset key):</label>
+              <input type="text" id="inpLedImage" placeholder="Để trống = lấy ảnh bài hiện tại" value="${rpcConfig.ledImage || ''}" />
+            </div>
+            <div style="display:flex; align-items:center; padding-top:16px;">
+              <label style="cursor:pointer; font-size:13px; text-transform:none;">
+                <input type="checkbox" id="chkLedShowW2" ${rpcConfig.ledShowW2 === true ? 'checked' : ''} style="width:auto; vertical-align:middle; margin-right:6px;" />
+                Hiện thêm Widget 2 (+1) khi đang bật LED Idle
+              </label>
+            </div>
+          </div>
+
+          <label>Danh Sách Các Khung Animation (Mỗi dòng = 1 khung phát tuần tự lên Nametag):</label>
+          <textarea id="taLedFrames" rows="4" style="width:100%; font-family:monospace; font-size:13px;" placeholder="▁ ▂ ▄ ▆ █ ▆ ▄ ▂ ▁&#10;▃ ▅ █ ▇ ▅ ▃ ▆ █ ▄"></textarea>
+
+          <div class="btn-row" style="margin-top: 8px; margin-bottom: 0;">
+            <button type="button" id="btnApplyLedIdle" class="btn-submit" style="margin-top:0; background: linear-gradient(90deg, #00b8d4, #5865f2);">📺 Bật &amp; Phát LED Animation Lên Nametag Ngay</button>
+          </div>
+        </div>
+
         <!-- KHU VỰC QUẢN LÝ PRESET VĨNH VIỄN -->
         <div class="card" style="border: 1px solid #5865f2;">
           <h3 style="margin-top: 0; color: #5865f2;">📁 Bộ Quản Lý Preset (Lưu trữ vĩnh viễn không sợ mất)</h3>
@@ -2869,6 +3145,7 @@ app.get('/', (req, res) => {
                   <option value="dual_2w2" ${rpcConfig.profileLayout === 'dual_2w2' ? 'selected' : ''}>🟢 2W-2 · SpotifyRPC Slider 1s + Widget 2 (555h)</option>
                   <option value="spotify_clean" ${rpcConfig.profileLayout === 'spotify_clean' ? 'selected' : ''}>🎧 1 Thẻ Spotify Native (Thanh trượt 1s/lần + Đồng hồ ghép)</option>
                   <option value="single_4line" ${rpcConfig.profileLayout === 'single_4line' ? 'selected' : ''}>🎵 1 Thẻ Tách 4 Dòng + Đồng Hồ Xanh 555h (Progress Text 5s)</option>
+                  <option value="led_idle" ${rpcConfig.profileLayout === 'led_idle' ? 'selected' : ''}>📺 LED Idle · Animation Đèn LED Ở Thẻ Tên (Nametag)</option>
                 </select>
                 <input type="hidden" id="inpRpcMode" name="rpcMode" value="${rpcConfig.rpcMode || 'custom'}" />
               </div>
@@ -3062,7 +3339,16 @@ app.get('/', (req, res) => {
             realtimeLyrics: d.realtimeLyrics !== false && d.realtimeLyrics !== 'false',
             loopPlayback: d.loopPlayback !== false && d.loopPlayback !== 'false',
             mergeShortLyrics: d.mergeShortLyrics !== false && d.mergeShortLyrics !== 'false',
-            lyricOffsetSec: !isNaN(off) ? Math.max(-10, Math.min(10, Math.round(off * 100) / 100)) : 0.35
+            lyricOffsetSec: !isNaN(off) ? Math.max(-10, Math.min(10, Math.round(off * 100) / 100)) : 0.35,
+            ledPreset: d.ledPreset || 'equalizer',
+            ledType: d.ledType || 'PLAYING',
+            ledHeader: d.ledHeader !== undefined ? d.ledHeader : 'Standby',
+            ledTitle: d.ledTitle !== undefined ? d.ledTitle : 'LED Matrix Idle',
+            ledImage: d.ledImage || '',
+            ledIntervalSec: Math.max(4.2, Math.min(60, parseFloat(d.ledIntervalSec) || 5.0)),
+            ledShowW2: d.ledShowW2 === true || d.ledShowW2 === 'true',
+            autoIdleOnPause: d.autoIdleOnPause === true || d.autoIdleOnPause === 'true',
+            ledFrames: d.ledFrames !== undefined ? String(d.ledFrames) : ''
           };
         }
 
@@ -3135,7 +3421,16 @@ app.get('/', (req, res) => {
             realtimeLyrics: document.getElementById('inpRealtimeLyrics').checked,
             loopPlayback: document.getElementById('inpLoopPlayback').checked,
             mergeShortLyrics: document.getElementById('inpMergeShortLyrics').checked,
-            lyricOffsetSec: typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35
+            lyricOffsetSec: typeof lyricOffsetClient === 'number' ? lyricOffsetClient : 0.35,
+            ledPreset: currentLedPresetKey,
+            ledType: document.getElementById('inpLedType').value,
+            ledHeader: document.getElementById('inpLedHeader').value,
+            ledTitle: document.getElementById('inpLedTitle').value,
+            ledImage: document.getElementById('inpLedImage').value,
+            ledIntervalSec: document.getElementById('inpLedIntervalSec').value,
+            ledShowW2: document.getElementById('chkLedShowW2').checked,
+            autoIdleOnPause: document.getElementById('chkAutoIdleOnPause').checked,
+            ledFrames: document.getElementById('taLedFrames').value
           });
         }
 
@@ -3222,6 +3517,17 @@ app.get('/', (req, res) => {
           document.getElementById('chkLoopPlayback').checked = loopEnabled;
           document.getElementById('inpMergeShortLyrics').checked = mergeEnabled;
           document.getElementById('chkMergeShortLyrics').checked = mergeEnabled;
+          if (data.ledPreset !== undefined) {
+            currentLedPresetKey = data.ledPreset || 'equalizer';
+          }
+          if (data.ledType !== undefined) document.getElementById('inpLedType').value = data.ledType || 'PLAYING';
+          if (data.ledHeader !== undefined) document.getElementById('inpLedHeader').value = data.ledHeader || 'Standby';
+          if (data.ledTitle !== undefined) document.getElementById('inpLedTitle').value = data.ledTitle || 'LED Matrix Idle';
+          if (data.ledImage !== undefined) document.getElementById('inpLedImage').value = data.ledImage || '';
+          if (data.ledIntervalSec !== undefined) document.getElementById('inpLedIntervalSec').value = Math.max(4.2, parseFloat(data.ledIntervalSec) || 5.0);
+          if (data.ledShowW2 !== undefined) document.getElementById('chkLedShowW2').checked = data.ledShowW2 === true || data.ledShowW2 === 'true';
+          if (data.autoIdleOnPause !== undefined) document.getElementById('chkAutoIdleOnPause').checked = data.autoIdleOnPause === true || data.autoIdleOnPause === 'true';
+          if (data.ledFrames !== undefined && data.ledFrames) document.getElementById('taLedFrames').value = data.ledFrames;
           if (typeof data.lyricOffsetSec === 'number' && !isNaN(data.lyricOffsetSec)) {
             lyricOffsetClient = data.lyricOffsetSec;
             const badge = document.getElementById('lyricOffsetBadge');
@@ -3244,6 +3550,47 @@ app.get('/', (req, res) => {
           return cleaned || '♪♪♪';
         }
 
+        const ledPresetsClient = ${JSON.stringify(LED_IDLE_PRESETS).replace(/</g, '\\u003c')};
+        let currentLedPresetKey = ${JSON.stringify(rpcConfig.ledPreset || 'equalizer')};
+        const initialLedFramesClient = ${JSON.stringify(rpcConfig.ledFrames || defaultRpcConfig.ledFrames).replace(/</g, '\\u003c')};
+
+        function formatClientLedTokens(txt) {
+          const d = new Date(Date.now() + 7 * 3600 * 1000);
+          const pad2 = (n) => (n < 10 ? '0' : '') + n;
+          const hhmm = pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes());
+          const ddmm = pad2(d.getUTCDate()) + '/' + pad2(d.getUTCMonth() + 1);
+          const acc = formatAccClient(accBaseTimestamp);
+          return String(txt || '')
+            .replace(/\\{TIME\\}/gi, hhmm)
+            .replace(/\\{DATE\\}/gi, ddmm)
+            .replace(/\\{UPTIME\\}/gi, acc);
+        }
+
+        function getClientCurrentLedFrame() {
+          const ta = document.getElementById('taLedFrames');
+          const raw = ta ? ta.value : initialLedFramesClient;
+          const frames = String(raw || '').split('\\n').map(s => s.trim()).filter(Boolean);
+          const list = frames.length > 0 ? frames : ['▁ ▂ ▄ ▆ █ ▆ ▄ ▂ ▁'];
+          const secEl = document.getElementById('inpLedIntervalSec');
+          const ms = Math.round(Math.max(4.2, parseFloat(secEl?.value) || 5.0) * 1000);
+          const idx = Math.floor(Date.now() / ms) % list.length;
+          return formatClientLedTokens(list[idx]);
+        }
+
+        function selectLedPreset(key) {
+          const p = ledPresetsClient[key];
+          if (!p) return;
+          currentLedPresetKey = key;
+          document.getElementById('inpLedHeader').value = p.header;
+          document.getElementById('inpLedTitle').value = p.title;
+          document.getElementById('taLedFrames').value = p.frames;
+          document.querySelectorAll('[data-led-preset]').forEach(btn => {
+            if (btn.dataset.ledPreset === key) btn.classList.add('active');
+            else btn.classList.remove('active');
+          });
+          updateLivePreview();
+        }
+
         function updateLivePreview(forcedImg) {
           const name = document.getElementById('inpName').value;
           const details = document.getElementById('inpDetails').value;
@@ -3256,8 +3603,39 @@ app.get('/', (req, res) => {
           const layout = document.getElementById('inpProfileLayout').value || 'dual_2w3';
           const platformName = document.getElementById('inpPlatformName').value || 'Spotify';
 
-          const coverSrc = resolvePreviewImage(spImg || imgVal, forcedImg);
+          const ledImgVal = (document.getElementById('inpLedImage')?.value || '').trim();
+          const coverSrc = layout === 'led_idle' && ledImgVal
+            ? resolvePreviewImage(ledImgVal, '')
+            : resolvePreviewImage(spImg || imgVal, forcedImg);
           const w2Src = w2ImgVal ? resolvePreviewImage(w2ImgVal, '') : coverSrc;
+
+          if (layout === 'led_idle') {
+            const ledFrame = getClientCurrentLedFrame();
+            const ledType = document.getElementById('inpLedType')?.value || 'PLAYING';
+            const ledHeader = formatClientLedTokens(document.getElementById('inpLedHeader')?.value || 'Standby');
+            const ledTitle = formatClientLedTokens(document.getElementById('inpLedTitle')?.value || 'LED Matrix Idle');
+            const ledShowW2 = Boolean(document.getElementById('chkLedShowW2')?.checked);
+            const ledTypesMap = { PLAYING: 'Playing ' + ledHeader, LISTENING: 'Listening to ' + ledHeader, WATCHING: 'Watching ' + ledHeader, COMPETING: 'Competing in ' + ledHeader };
+            document.getElementById('pvType').innerText = ledTypesMap[ledType] || ledHeader;
+            document.getElementById('pvName').innerText = ledTitle || ledHeader;
+            document.getElementById('pvDetails').style.display = 'none';
+            document.getElementById('pvState').innerText = ledFrame;
+            document.getElementById('pvImage').src = coverSrc;
+            document.getElementById('pvBtn1').style.display = 'none';
+            document.getElementById('pvSingleAccRow').style.display = 'block';
+            document.getElementById('pvSingleAccRow').innerText = formatAccClient(accBaseTimestamp);
+            document.getElementById('pvWidget2Box').style.display = ledShowW2 ? 'flex' : 'none';
+            document.getElementById('pvWidget2Name').innerText = ledTitle || ledHeader;
+            document.getElementById('pvWidget2Image').src = w2Src;
+            document.getElementById('pvWidget2Time').innerText = formatAccClient(accBaseTimestamp);
+            document.getElementById('pvNameplateText').innerText = ledFrame;
+            document.getElementById('pvNameplatePlus').innerText = ledShowW2 ? '+1' : '';
+            document.querySelectorAll('.layout-pill[data-layout]').forEach(btn => {
+              if (btn.dataset.layout === layout) btn.classList.add('active');
+              else btn.classList.remove('active');
+            });
+            return;
+          }
 
           const isDual = layout.startsWith('dual_');
           const pureLyricPreview = cleanClientPureLyric(
@@ -3290,7 +3668,7 @@ app.get('/', (req, res) => {
           document.getElementById('pvNameplateText').innerText = layout === 'dual_2w3_lyric' ? pureLyricPreview : (name || 'Tên bài hát');
           document.getElementById('pvNameplatePlus').innerText = isDual ? '+1' : '';
 
-          document.querySelectorAll('.layout-pill').forEach(btn => {
+          document.querySelectorAll('.layout-pill[data-layout]').forEach(btn => {
             if (btn.dataset.layout === layout) btn.classList.add('active');
             else btn.classList.remove('active');
           });
@@ -3871,6 +4249,14 @@ app.get('/', (req, res) => {
           const sAccEl = document.getElementById('pvSingleAccRow');
           if (sAccEl) sAccEl.innerText = accText;
 
+          if ((document.getElementById('inpProfileLayout')?.value || '') === 'led_idle') {
+            const curFrame = getClientCurrentLedFrame();
+            const pvStateEl = document.getElementById('pvState');
+            const pvNpEl = document.getElementById('pvNameplateText');
+            if (pvStateEl && pvStateEl.innerText !== curFrame) pvStateEl.innerText = curFrame;
+            if (pvNpEl && pvNpEl.innerText !== curFrame) pvNpEl.innerText = curFrame;
+          }
+
           const pct = Math.min(100, Math.max(0, (elapsed / (duration || 1)) * 100));
           document.getElementById('pvProgressFill').style.width = pct + '%';
 
@@ -4051,6 +4437,49 @@ app.get('/', (req, res) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ mergeShortLyrics: e.target.checked })
           }).then(r => r.json()).then((j) => showToast('Đã ' + (e.target.checked ? 'BẬT' : 'TẮT') + ' gộp câu ngắn (' + (j.rpcLinesCount || 0) + ' cụm Discord)')).catch(() => {});
+        };
+
+        document.getElementById('taLedFrames').value = initialLedFramesClient;
+        ['inpLedType', 'inpLedHeader', 'inpLedTitle', 'inpLedImage', 'inpLedIntervalSec', 'taLedFrames'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener('input', () => updateLivePreview());
+        });
+        document.getElementById('chkLedShowW2').onchange = () => updateLivePreview();
+        document.getElementById('chkAutoIdleOnPause').onchange = (e) => {
+          fetch('/api/idle/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ autoIdleOnPause: e.target.checked })
+          }).then(() => showToast(e.target.checked ? '💤 Đã BẬT tự chuyển LED Idle khi Spotify Pause' : 'Đã TẮT tự chuyển LED Idle khi Pause')).catch(() => {});
+        };
+        document.getElementById('btnApplyLedIdle').onclick = async () => {
+          const payload = {
+            ledPreset: currentLedPresetKey,
+            ledType: document.getElementById('inpLedType').value,
+            ledHeader: document.getElementById('inpLedHeader').value,
+            ledTitle: document.getElementById('inpLedTitle').value,
+            ledImage: document.getElementById('inpLedImage').value,
+            ledIntervalSec: document.getElementById('inpLedIntervalSec').value,
+            ledShowW2: document.getElementById('chkLedShowW2').checked,
+            autoIdleOnPause: document.getElementById('chkAutoIdleOnPause').checked,
+            ledFrames: document.getElementById('taLedFrames').value,
+            activate: true
+          };
+          document.getElementById('inpProfileLayout').value = 'led_idle';
+          document.getElementById('inpRpcMode').value = 'custom';
+          updateLivePreview();
+          try {
+            const res = await fetch('/api/idle/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            const json = await res.json();
+            if (json.success) showToast('📺 ' + json.message);
+            else showToast('❌ ' + (json.error || 'Lỗi bật LED Idle'), true);
+          } catch (e) {
+            showToast('❌ Không thể kết nối server', true);
+          }
         };
 
         // Khởi tạo lời bài hát khi trang nạp

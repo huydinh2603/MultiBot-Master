@@ -1,0 +1,2 @@
+# Đảm bảo toàn bộ script bash luôn dùng chuẩn xuống dòng LF (tránh lỗi \r trên Linux/Termux)
+*.sh text eol=lf

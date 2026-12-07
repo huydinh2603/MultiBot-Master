@@ -7,7 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const WIDGET_PORT = parseInt(process.env.WIDGET_PORT || '3005', 10);
+const WIDGET_PORT = parseInt(process.env.WIDGET_PORT || (process.env.RENDER === 'true' ? '3005' : '3000'), 10);
+const IS_RENDER = process.env.RENDER === 'true';
 const WIDGET_URL = process.env.WIDGET_URL || 'http://192.168.1.129:3000/';
 const COOLDOWN_FILE = path.join(os.tmpdir(), 'multibot_discord_429.json');
 const startTime = Date.now();
@@ -103,9 +104,11 @@ function getBotStatuses() {
     widget: {
       name: 'Widget',
       type: 'Node.js 20 (discord.js-selfbot-v13)',
-      description: 'Custom Rich Presence 24/7 (Đang chạy an toàn tại nhà: 192.168.1.129:3000)',
+      description: IS_RENDER
+        ? 'Custom Rich Presence 24/7 (Đang chạy an toàn tại nhà: 192.168.1.129:3000)'
+        : `Custom Rich Presence 24/7 (Đang chạy cục bộ tại cổng ${WIDGET_PORT})`,
       configured: true,
-      url: WIDGET_URL,
+      url: IS_RENDER ? WIDGET_URL : `:${WIDGET_PORT}`,
     },
   };
 }
@@ -153,8 +156,16 @@ const server = http.createServer((req, res) => {
     return proxyToWidget(req, res);
   }
 
-  // 4. Proxy /widget to Widget's Express Web UI or Redirect to Home Device
+  // 4. Redirect /widget cleanly to Widget Web UI (local port when on Termux/PC, or WIDGET_URL on Render)
   if (pathname === '/widget' || pathname.startsWith('/widget/')) {
+    if (!IS_RENDER) {
+      const hostHeader = String(req.headers.host || 'localhost');
+      const hostOnly = hostHeader.startsWith('[')
+        ? hostHeader.replace(/:\d+$/, '')
+        : hostHeader.split(':')[0];
+      res.writeHead(302, { Location: `http://${hostOnly}:${WIDGET_PORT}/` });
+      return res.end();
+    }
     res.writeHead(302, { Location: WIDGET_URL });
     return res.end();
   }
@@ -397,7 +408,7 @@ const server = http.createServer((req, res) => {
             <div class="bot-desc">${b.description}</div>
           </div>
           <div class="bot-actions">
-            ${isWidget ? `<a href="${WIDGET_URL}" target="_blank" rel="noopener noreferrer" class="btn">Mở Giao Diện Widget</a>` : ''}
+            ${isWidget ? `<a href="${IS_RENDER ? WIDGET_URL : '/widget'}" ${IS_RENDER ? 'target="_blank" rel="noopener noreferrer"' : ''} class="btn">Mở Giao Diện Widget</a>` : ''}
             <a href="/status" class="btn btn-secondary">Xem JSON Status</a>
           </div>
         </div>`;

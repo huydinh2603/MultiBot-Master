@@ -1,13 +1,45 @@
 // ==============================================================================
 // Multi-Bot Master — PM2 Ecosystem Configuration
-// Ultra-optimized for 512MB RAM Container on Render.com Free Tier
+// Tự động tương thích cả Render.com (512MB RAM) lẫn Termux / Linux VPS
 // ==============================================================================
+const fs = require('node:fs');
+const path = require('node:path');
+
+// Tự động nạp file .env ở thư mục gốc nếu chạy cục bộ (không ghi đè biến đã có sẵn)
+function loadRootEnvFile() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+  try {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && (process.env[key] === undefined || process.env[key] === '')) {
+        process.env[key] = val;
+      }
+    }
+  } catch (err) {
+    console.warn('[PM2 Config] Không thể đọc file .env:', err.message);
+  }
+}
+
+loadRootEnvFile();
 
 const isRender = process.env.RENDER === 'true';
 const runWidgetOnRender =
   process.env.ENABLE_RENDER_WIDGET === 'true' ||
   Boolean(process.env.DISCORD_PROXY || process.env.PROXY_URL || process.env.USER_PROXY);
-const includeWidget = !isRender || runWidgetOnRender;
+const includeWidget = process.env.DISABLE_WIDGET !== 'true' && (!isRender || runWidgetOnRender);
+const pythonBin = fs.existsSync('/opt/venv/bin/python3') ? '/opt/venv/bin/python3' : 'python3';
+const widgetPort = process.env.WIDGET_PORT || (isRender ? '3005' : '3000');
+const pyMaxMem = isRender ? '100M' : '160M';
 
 const apps = [
   // --------------------------------------------------------------------------
@@ -21,7 +53,8 @@ const apps = [
     env: {
       NODE_ENV: 'production',
       PORT: process.env.PORT || '8080',
-      WIDGET_PORT: '3005',
+      WIDGET_PORT: widgetPort,
+      RENDER: process.env.RENDER || '',
     },
     restart_delay: 3000,
     max_restarts: 10,
@@ -35,7 +68,7 @@ const apps = [
     name: 'bot-autores',
     script: 'main.py',
     cwd: './bots/autores',
-    interpreter: 'python3',
+    interpreter: pythonBin,
     env: {
       PYTHONUNBUFFERED: '1',
       MALLOC_TRIM_THRESHOLD_: '100000',
@@ -48,7 +81,7 @@ const apps = [
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: '100M',
+    max_memory_restart: pyMaxMem,
   },
 
   // --------------------------------------------------------------------------
@@ -58,7 +91,7 @@ const apps = [
     name: 'bot-voiceguard',
     script: 'main.py',
     cwd: './bots/voiceguard',
-    interpreter: 'python3',
+    interpreter: pythonBin,
     env: {
       PYTHONUNBUFFERED: '1',
       MALLOC_TRIM_THRESHOLD_: '100000',
@@ -72,7 +105,7 @@ const apps = [
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: '100M',
+    max_memory_restart: pyMaxMem,
   },
 
   // --------------------------------------------------------------------------
@@ -82,7 +115,7 @@ const apps = [
     name: 'bot-moderator',
     script: 'main.py',
     cwd: './bots/moderator',
-    interpreter: 'python3',
+    interpreter: pythonBin,
     env: {
       PYTHONUNBUFFERED: '1',
       MALLOC_TRIM_THRESHOLD_: '100000',
@@ -95,7 +128,7 @@ const apps = [
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: '110M',
+    max_memory_restart: isRender ? '110M' : '160M',
   },
 
   // --------------------------------------------------------------------------
@@ -116,29 +149,29 @@ const apps = [
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: '100M',
+    max_memory_restart: isRender ? '100M' : '140M',
   },
 ];
 
 // Chỉ chạy bot-widget trên Render khi bật ENABLE_RENDER_WIDGET=true hoặc cấu hình DISCORD_PROXY
-// (Mặc định Widget chạy an toàn trên điện thoại/máy cá nhân tại nhà để bảo vệ tài khoản Discord)
+// Khi chạy cục bộ (Termux / PC / VPS), Widget chạy trực tiếp trên cùng máy ở cổng 3000
 if (includeWidget) {
   apps.push({
     name: 'bot-widget',
     script: 'index.js',
     cwd: './bots/widget',
-    node_args: '--max-old-space-size=64 --expose-gc',
+    node_args: '--max-old-space-size=96 --expose-gc',
     env: {
       NODE_ENV: 'production',
       ORCHESTRATOR: 'true',
-      PORT: '3005',
-      WIDGET_PORT: '3005',
+      PORT: widgetPort,
+      WIDGET_PORT: widgetPort,
       USER_TOKEN: process.env.USER_TOKEN || process.env.TOKEN_USER || process.env.TOKEN_WIDGET || process.env.WIDGET_TOKEN,
       DISCORD_PROXY: process.env.DISCORD_PROXY || process.env.PROXY_URL || process.env.USER_PROXY,
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: '100M',
+    max_memory_restart: isRender ? '100M' : '160M',
   });
 } else {
   console.log('[PM2 Config] Bỏ qua bot-widget trên Render (Widget đang chạy tại nhà). Đặt ENABLE_RENDER_WIDGET=true nếu muốn chạy trên Render.');

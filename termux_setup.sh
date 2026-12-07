@@ -1,49 +1,51 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -e
 
-REPO_URL="https://github.com/huydinh2603/MultiBot-Master.git"
-PREFIX_USR="${PREFIX:-/data/data/com.termux/files/usr}"
-DEBIAN_MARKER="$PREFIX_USR/var/lib/proot-distro/installed-rootfs/debian"
+main() {
+  REPO_URL="https://github.com/huydinh2603/MultiBot-Master.git"
+  PREFIX_USR="${PREFIX:-/data/data/com.termux/files/usr}"
+  DEBIAN_MARKER="$PREFIX_USR/var/lib/proot-distro/installed-rootfs/debian"
 
-echo "====================================================================="
-echo "  MULTIBOT-MASTER — TRÌNH TRIỂN KHAI TỰ ĐỘNG TRÊN TERMUX (ANDROID)"
-echo "  (Chạy toàn bộ 5 Bot qua Debian proot-distro — Miễn nhiễm 429 IP)"
-echo "====================================================================="
-echo ""
+  echo "====================================================================="
+  echo "  MULTIBOT-MASTER — TRÌNH TRIỂN KHAI TỰ ĐỘNG TRÊN TERMUX (ANDROID)"
+  echo "  (Chạy toàn bộ 5 Bot qua Debian proot-distro — Miễn nhiễm 429 IP)"
+  echo "====================================================================="
+  echo ""
 
-# Kiểm tra đang chạy trên Termux hay bên trong proot Debian
-if [ ! -d "/data/data/com.termux/files/usr" ] || ! command -v pkg >/dev/null 2>&1; then
-  echo "❌ Script này cần được chạy trực tiếp ngoài màn hình Termux (không chạy bên trong proot)."
-  exit 1
-fi
+  # Kiểm tra đang chạy trên Termux hay bên trong proot Debian
+  if [ ! -d "/data/data/com.termux/files/usr" ] || ! command -v pkg >/dev/null 2>&1; then
+    echo "❌ Script này cần được chạy trực tiếp ngoài màn hình Termux (không chạy bên trong proot)."
+    exit 1
+  fi
 
-echo "[1/6] Bật chống ngủ màn hình (termux-wake-lock) & cài gói nền tảng..."
-if command -v termux-wake-lock >/dev/null 2>&1; then
-  termux-wake-lock || true
-fi
+  echo "[1/6] Bật chống ngủ màn hình (termux-wake-lock) & cài gói nền tảng..."
+  if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock || true
+  fi
 
-# Giải phóng cổng 3000 nếu trước đó có Widget chạy lẻ ngoài Termux
-pkill -f "bots/widget" >/dev/null 2>&1 || true
+  pkg update -y < /dev/null
+  pkg install -y proot-distro git curl procps < /dev/null
 
-pkg update -y
-pkg install -y proot-distro git curl
+  # Giải phóng cổng 3000 nếu trước đó có Widget chạy lẻ ngoài Termux
+  pkill -f "bots/widget" >/dev/null 2>&1 || true
 
-echo ""
-echo "[2/6] Kiểm tra và cài đặt Debian Linux (proot-distro)..."
-if [ ! -d "$DEBIAN_MARKER" ]; then
-  proot-distro install debian
-else
-  echo "  -> Đã có sẵn Debian rootfs, bỏ qua bước tải mới."
-fi
+  echo ""
+  echo "[2/6] Kiểm tra và cài đặt Debian Linux (proot-distro)..."
+  if [ ! -d "$DEBIAN_MARKER" ]; then
+    proot-distro install debian < /dev/null
+  else
+    echo "  -> Đã có sẵn Debian rootfs, bỏ qua bước tải mới."
+  fi
 
-echo ""
-echo "[3/6] Cài đặt Python, FFmpeg, Node.js 20, PM2 & mã nguồn bên trong Debian..."
-SETUP_INNER="$HOME/.multibot_debian_setup.sh"
-cat > "$SETUP_INNER" <<'EOF_DEBIAN'
+  echo ""
+  echo "[3/6] Cài đặt Python, FFmpeg, Node.js 20, PM2 & mã nguồn bên trong Debian..."
+  SETUP_INNER="$HOME/.multibot_debian_setup.sh"
+  cat > "$SETUP_INNER" <<'EOF_DEBIAN'
 #!/bin/bash
 set -e
 export DEBIAN_FRONTEND=noninteractive
 
+echo "  -> [3.1] Cài đặt gói hệ thống Debian (Python, FFmpeg, Build tools)..."
 apt-get update
 apt-get install -y --no-install-recommends \
   -o Dpkg::Options::="--force-confdef" \
@@ -52,10 +54,12 @@ apt-get install -y --no-install-recommends \
   python3-pip \
   python3-venv \
   python3-dev \
+  python3-setuptools \
   ffmpeg \
   libffi-dev \
   libnacl-dev \
   build-essential \
+  pkg-config \
   git \
   curl \
   ca-certificates \
@@ -71,17 +75,18 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 if [ "$NEED_NODE20" -eq 1 ]; then
-  echo "  -> Đang cài đặt Node.js 20 LTS..."
+  echo "  -> [3.2] Đang cài đặt Node.js 20 LTS..."
   curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
   apt-get install -y nodejs
 fi
 
 if ! command -v pm2 >/dev/null 2>&1; then
+  echo "  -> [3.3] Cài đặt PM2..."
   npm install -g pm2
 fi
 
+echo "  -> [3.4] Đồng bộ mã nguồn MultiBot-Master..."
 if [ -d "/root/MultiBot-Master/.git" ]; then
-  echo "  -> Đang cập nhật mã nguồn MultiBot-Master mới nhất..."
   cd /root/MultiBot-Master
   git fetch origin
   git checkout main || true
@@ -111,12 +116,14 @@ if [ -d "/termux_home/MultiBot-Master/bots/widget" ]; then
   fi
 fi
 
+echo "  -> [3.5] Cài đặt thư viện Python (/opt/venv)..."
 if [ ! -d "/opt/venv" ]; then
   python3 -m venv /opt/venv
 fi
 /opt/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel
 /opt/venv/bin/pip install --no-cache-dir -r /root/MultiBot-Master/requirements.txt
 
+echo "  -> [3.6] Cài đặt thư viện Node.js cho Hub, Sheriff & Widget..."
 cd /root/MultiBot-Master
 npm install --omit=dev
 cd /root/MultiBot-Master/bots/sheriff && npm install --omit=dev
@@ -125,28 +132,34 @@ cd /root/MultiBot-Master/bots/widget && npm install --omit=dev
 echo "  -> Cài đặt thư viện trong Debian hoàn tất!"
 EOF_DEBIAN
 
-proot-distro login debian --bind "$HOME:/termux_home" -- bash /termux_home/.multibot_debian_setup.sh
-rm -f "$SETUP_INNER"
+  proot-distro login debian --bind "$HOME:/termux_home" -- bash /termux_home/.multibot_debian_setup.sh < /dev/null
+  rm -f "$SETUP_INNER"
 
-echo ""
-echo "[4/6] Kiểm tra & Cấu hình file .env (Token các Bot)..."
-HAS_ENV=$(proot-distro login debian -- bash -c '[ -s /root/MultiBot-Master/.env ] && echo 1 || echo 0')
+  echo ""
+  echo "[4/6] Kiểm tra & Cấu hình file .env (Token các Bot)..."
+  HAS_TOKENS=$(proot-distro login debian -- bash -c '
+    if [ -f /root/MultiBot-Master/.env ] && grep -qE "^(TOKEN_(AUTORES|VOICEGUARD|MODERATOR|SHERIFF)|(AUTORES|VOICEGUARD|MODERATOR|SHERIFF)_TOKEN)=[^[:space:]#]+" /root/MultiBot-Master/.env; then
+      echo 1
+    else
+      echo 0
+    fi
+  ' < /dev/null | tr -d '[:space:]' | tail -c 1)
 
-if [ "$HAS_ENV" = "0" ] && [ -r /dev/tty ]; then
-  echo "Chưa có file cấu hình Token (.env). Vui lòng nhập Token các bot (bỏ trống + Enter nếu chưa dùng):"
-  printf "  • TOKEN_AUTORES: " > /dev/tty
-  IFS= read -r IN_AUTORES < /dev/tty
-  printf "  • TOKEN_VOICEGUARD: " > /dev/tty
-  IFS= read -r IN_VOICEGUARD < /dev/tty
-  printf "  • VOICEGUARD_CHANNEL_ID (ID phòng voice 24/7): " > /dev/tty
-  IFS= read -r IN_VG_CH < /dev/tty
-  printf "  • TOKEN_MODERATOR: " > /dev/tty
-  IFS= read -r IN_MODERATOR < /dev/tty
-  printf "  • TOKEN_SHERIFF: " > /dev/tty
-  IFS= read -r IN_SHERIFF < /dev/tty
+  if [ "$HAS_TOKENS" = "0" ] && [ -r /dev/tty ]; then
+    echo "Chưa có Token nào được cấu hình trong .env. Vui lòng nhập Token các bot (bỏ trống + Enter nếu chưa dùng):"
+    printf "  • TOKEN_AUTORES: " > /dev/tty
+    IFS= read -r IN_AUTORES < /dev/tty
+    printf "  • TOKEN_VOICEGUARD: " > /dev/tty
+    IFS= read -r IN_VOICEGUARD < /dev/tty
+    printf "  • VOICEGUARD_CHANNEL_ID (ID phòng voice 24/7): " > /dev/tty
+    IFS= read -r IN_VG_CH < /dev/tty
+    printf "  • TOKEN_MODERATOR: " > /dev/tty
+    IFS= read -r IN_MODERATOR < /dev/tty
+    printf "  • TOKEN_SHERIFF: " > /dev/tty
+    IFS= read -r IN_SHERIFF < /dev/tty
 
-  TMP_ENV="$HOME/.multibot_env_tmp"
-  cat > "$TMP_ENV" <<EOF_ENV
+    TMP_ENV="$HOME/.multibot_env_tmp"
+    cat > "$TMP_ENV" <<EOF_ENV
 PORT=8080
 TOKEN_AUTORES=$IN_AUTORES
 TOKEN_VOICEGUARD=$IN_VOICEGUARD
@@ -155,19 +168,19 @@ TOKEN_MODERATOR=$IN_MODERATOR
 TOKEN_SHERIFF=$IN_SHERIFF
 EOF_ENV
 
-  proot-distro login debian --bind "$HOME:/termux_home" -- bash -c '
-    mv /termux_home/.multibot_env_tmp /root/MultiBot-Master/.env
-    chmod 600 /root/MultiBot-Master/.env
-  '
-  echo "  -> Đã lưu cấu hình an toàn vào /root/MultiBot-Master/.env"
-else
-  echo "  -> Đã có sẵn file .env (hoặc không ở chế độ nhập tay), giữ nguyên cấu hình hiện tại."
-fi
+    proot-distro login debian --bind "$HOME:/termux_home" -- bash -c '
+      mv /termux_home/.multibot_env_tmp /root/MultiBot-Master/.env
+      chmod 600 /root/MultiBot-Master/.env
+    ' < /dev/null
+    echo "  -> Đã lưu cấu hình an toàn vào /root/MultiBot-Master/.env"
+  else
+    echo "  -> Đã tìm thấy Token trong /root/MultiBot-Master/.env, giữ nguyên cấu hình hiện tại."
+  fi
 
-echo ""
-echo "[5/6] Tạo script khởi chạy & tự động cập nhật trong Termux..."
+  echo ""
+  echo "[5/6] Tạo script khởi chạy & tự động cập nhật trong Termux..."
 
-cat > "$HOME/start-multibot.sh" <<'EOF_START'
+  cat > "$HOME/start-multibot.sh" <<'EOF_START'
 #!/data/data/com.termux/files/usr/bin/bash
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
@@ -183,11 +196,11 @@ echo "  • Widget (RPC):    http://${LAN_IP:-localhost}:3000"
 echo "  • Nhấn Ctrl + C để dừng toàn bộ hệ thống."
 echo "===================================================="
 
-proot-distro login debian -- bash -lc "export PATH=/opt/venv/bin:\$PATH; cd /root/MultiBot-Master && exec pm2-runtime ecosystem.config.cjs"
+proot-distro login debian -- bash -lc "export HOME=/root PM2_HOME=/root/.pm2 PATH=/opt/venv/bin:\$PATH; cd /root/MultiBot-Master && exec pm2-runtime ecosystem.config.cjs < /dev/null"
 EOF_START
-chmod +x "$HOME/start-multibot.sh"
+  chmod +x "$HOME/start-multibot.sh"
 
-cat > "$HOME/update-multibot.sh" <<'EOF_UPDATE'
+  cat > "$HOME/update-multibot.sh" <<'EOF_UPDATE'
 #!/data/data/com.termux/files/usr/bin/bash
 echo "🔄 Đang cập nhật MultiBot-Master mới nhất từ GitHub..."
 proot-distro login debian -- bash -lc "
@@ -197,31 +210,34 @@ proot-distro login debian -- bash -lc "
   npm install --omit=dev &&
   cd bots/sheriff && npm install --omit=dev &&
   cd ../widget && npm install --omit=dev
-"
+" < /dev/null
 echo "✅ Đã cập nhật xong! Chạy ./start-multibot.sh để khởi động lại."
 EOF_UPDATE
-chmod +x "$HOME/update-multibot.sh"
+  chmod +x "$HOME/update-multibot.sh"
 
-mkdir -p "$HOME/.termux/boot"
-cat > "$HOME/.termux/boot/start-multibot.sh" <<'EOF_BOOT'
+  mkdir -p "$HOME/.termux/boot"
+  cat > "$HOME/.termux/boot/start-multibot.sh" <<'EOF_BOOT'
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock
 sleep 15
 ( "$HOME/start-multibot.sh" > "$HOME/multibot-boot.log" 2>&1 ) &
 EOF_BOOT
-chmod +x "$HOME/.termux/boot/start-multibot.sh"
+  chmod +x "$HOME/.termux/boot/start-multibot.sh"
 
-echo ""
-echo "[6/6] Hoàn tất cài đặt!"
-echo "====================================================================="
-echo "  ✅ CÀI ĐẶT THÀNH CÔNG! Từ lần sau chỉ cần gõ: ./start-multibot.sh"
-echo "  🔄 Khi có bản mới trên GitHub, chỉ cần gõ:     ./update-multibot.sh"
-echo "====================================================================="
+  echo ""
+  echo "[6/6] Hoàn tất cài đặt!"
+  echo "====================================================================="
+  echo "  ✅ CÀI ĐẶT THÀNH CÔNG! Từ lần sau chỉ cần gõ: ./start-multibot.sh"
+  echo "  🔄 Khi có bản mới trên GitHub, chỉ cần gõ:     ./update-multibot.sh"
+  echo "====================================================================="
 
-if [ -r /dev/tty ]; then
-  printf "Bạn có muốn khởi động toàn bộ bot NGAY BÂY GIỜ không? (Y/n): " > /dev/tty
-  IFS= read -r START_NOW < /dev/tty
-  if [ "$START_NOW" != "n" ] && [ "$START_NOW" != "N" ]; then
-    exec "$HOME/start-multibot.sh"
+  if [ -r /dev/tty ]; then
+    printf "Bạn có muốn khởi động toàn bộ bot NGAY BÂY GIỜ không? (Y/n): " > /dev/tty
+    IFS= read -r START_NOW < /dev/tty
+    if [ "$START_NOW" != "n" ] && [ "$START_NOW" != "N" ]; then
+      exec "$HOME/start-multibot.sh"
+    fi
   fi
-fi
+}
+
+main "$@"

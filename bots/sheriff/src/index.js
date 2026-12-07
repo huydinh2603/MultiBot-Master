@@ -540,4 +540,7 @@ if (token) {
   } else {
     initBot(initialIntents);
   }
+} else {
+  // Giữ event loop mở ở chế độ standby khi chạy dưới Orchestrator (tránh PM2 restart liên tục)
+  setInterval(() => {}, 3600 * 1000);
 }

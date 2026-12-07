@@ -4,7 +4,8 @@ set -e
 main() {
   REPO_URL="https://github.com/huydinh2603/MultiBot-Master.git"
   PREFIX_USR="${PREFIX:-/data/data/com.termux/files/usr}"
-  DEBIAN_MARKER="$PREFIX_USR/var/lib/proot-distro/installed-rootfs/debian"
+  DEBIAN_MARKER_NEW="$PREFIX_USR/var/lib/proot-distro/containers/debian/rootfs"
+  DEBIAN_MARKER_OLD="$PREFIX_USR/var/lib/proot-distro/installed-rootfs/debian"
 
   echo "====================================================================="
   echo "  MULTIBOT-MASTER — TRÌNH TRIỂN KHAI TỰ ĐỘNG TRÊN TERMUX (ANDROID)"
@@ -31,7 +32,7 @@ main() {
 
   echo ""
   echo "[2/6] Kiểm tra và cài đặt Debian Linux (proot-distro)..."
-  if [ ! -d "$DEBIAN_MARKER" ]; then
+  if [ ! -d "$DEBIAN_MARKER_NEW" ] && [ ! -d "$DEBIAN_MARKER_OLD" ]; then
     proot-distro install debian < /dev/null
   else
     echo "  -> Đã có sẵn Debian rootfs, bỏ qua bước tải mới."
@@ -43,7 +44,10 @@ main() {
   cat > "$SETUP_INNER" <<'EOF_DEBIAN'
 #!/bin/bash
 set -e
+export HOME=/root
 export DEBIAN_FRONTEND=noninteractive
+export PATH="/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+hash -r
 
 echo "  -> [3.1] Cài đặt gói hệ thống Debian (Python, FFmpeg, Build tools)..."
 apt-get update
@@ -58,17 +62,20 @@ apt-get install -y --no-install-recommends \
   ffmpeg \
   libffi-dev \
   libnacl-dev \
+  libsodium-dev \
   build-essential \
   pkg-config \
+  sqlite3 \
+  libsqlite3-dev \
   git \
   curl \
   ca-certificates \
   gnupg
 
-# Đảm bảo Node.js >= 20 LTS tương thích hoàn toàn với discord.js v14 & yt-dlp
+# Đảm bảo Node.js >= 20 LTS bản Debian Linux (tránh nhầm Node Android của Termux)
 NEED_NODE20=1
-if command -v node >/dev/null 2>&1; then
-  NODE_MAJOR=$(node -v | sed 's/^v//' | cut -d. -f1)
+if [ -x /usr/bin/node ]; then
+  NODE_MAJOR=$(/usr/bin/node -v | sed 's/^v//' | cut -d. -f1)
   if [ "${NODE_MAJOR:-0}" -ge 20 ]; then
     NEED_NODE20=0
   fi
@@ -79,11 +86,13 @@ if [ "$NEED_NODE20" -eq 1 ]; then
   curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
   apt-get install -y nodejs
 fi
+hash -r
 
-if ! command -v pm2 >/dev/null 2>&1; then
+if [ ! -x /usr/bin/pm2 ] && [ ! -x /usr/local/bin/pm2 ]; then
   echo "  -> [3.3] Cài đặt PM2..."
   npm install -g pm2
 fi
+hash -r
 
 echo "  -> [3.4] Đồng bộ mã nguồn MultiBot-Master..."
 if [ -d "/root/MultiBot-Master/.git" ]; then
@@ -196,7 +205,7 @@ echo "  • Widget (RPC):    http://${LAN_IP:-localhost}:3000"
 echo "  • Nhấn Ctrl + C để dừng toàn bộ hệ thống."
 echo "===================================================="
 
-proot-distro login debian -- bash -lc "export HOME=/root PM2_HOME=/root/.pm2 PATH=/opt/venv/bin:\$PATH; cd /root/MultiBot-Master && exec pm2-runtime ecosystem.config.cjs < /dev/null"
+proot-distro login debian -- bash -lc "export HOME=/root PM2_HOME=/root/.pm2 PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; cd /root/MultiBot-Master && exec pm2-runtime ecosystem.config.cjs < /dev/null"
 EOF_START
   chmod +x "$HOME/start-multibot.sh"
 
@@ -204,6 +213,7 @@ EOF_START
 #!/data/data/com.termux/files/usr/bin/bash
 echo "🔄 Đang cập nhật MultiBot-Master mới nhất từ GitHub..."
 proot-distro login debian -- bash -lc "
+  export HOME=/root PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin &&
   cd /root/MultiBot-Master &&
   git pull --autostash --ff-only origin main &&
   /opt/venv/bin/pip install --no-cache-dir -r requirements.txt &&

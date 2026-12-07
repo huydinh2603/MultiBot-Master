@@ -21,6 +21,19 @@ const __dirname = path.dirname(__filename);
 const COOLDOWN_FILE = path.join(os.tmpdir(), 'multibot_discord_429.json');
 const STARTUP_DELAY_SEC = Math.max(0, Number(process.env.STARTUP_DELAY || 0) || 0);
 
+function resolveDiscordApiBase() {
+  const raw = (process.env.DISCORD_API_BASE || process.env.DISCORD_REST_PROXY || '').trim().replace(/\/+$/, '');
+  if (!raw) return 'https://discord.com/api';
+  let base = raw.replace(/\/v\d+$/i, '');
+  if (!base.endsWith('/api')) base = `${base}/api`;
+  return base;
+}
+
+const DISCORD_API_BASE = resolveDiscordApiBase();
+if (DISCORD_API_BASE !== 'https://discord.com/api') {
+  console.log(`[Sheriff] [REST Proxy] Sử dụng Discord API Base: ${DISCORD_API_BASE}/v10`);
+}
+
 // Biến lưu trạng thái chẩn đoán hệ thống
 let currentBotStatus = 'INITIALIZING';
 let lastLoginError = null;
@@ -67,7 +80,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     const start = Date.now();
     try {
-      const resGateway = await fetch('https://discord.com/api/v10/gateway/bot', {
+      const resGateway = await fetch(`${DISCORD_API_BASE}/v10/gateway/bot`, {
         headers: { Authorization: `Bot ${token}` },
       });
       const body = await resGateway.text();
@@ -198,7 +211,7 @@ function recordRateLimit(retryAfterSec = null, reason = '') {
   const baseWait = Math.min(90 * Math.pow(2, Math.min(attempts - 1, 3)), 900);
   let waitSec = baseWait;
   if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-    waitSec = Math.max(baseWait, Math.min(retryAfterSec, 1800));
+    waitSec = Math.max(baseWait, Math.min(retryAfterSec, 3600));
   }
   waitSec += 3 + Math.random() * 9;
 
@@ -275,7 +288,7 @@ async function initBot(intents, isFallback = false) {
   // Kiểm tra cooldown 429 dùng chung trước khi tạo Client hoặc gọi bất kỳ request nào tới Discord
   const { remainingMs, state } = getRemainingCooldownMs();
   if (remainingMs > 0) {
-    const staggerMs = ((STARTUP_DELAY_SEC % 25) * 1000) + 500 + Math.random() * 2500;
+    const staggerMs = (STARTUP_DELAY_SEC * 1000) + 500 + Math.random() * 2500;
     const waitMs = remainingMs + staggerMs;
     currentBotStatus = 'COOLDOWN_429';
     console.warn(
@@ -298,15 +311,16 @@ async function initBot(intents, isFallback = false) {
 
   // Kiểm tra nhanh tình trạng rate limit từ Discord trước khi khởi tạo Client
   try {
-    const preCheck = await fetch('https://discord.com/api/v10/gateway', { signal: AbortSignal.timeout(5000) });
+    const preCheck = await fetch(`${DISCORD_API_BASE}/v10/gateway`, { signal: AbortSignal.timeout(5000) });
     if (preCheck.status === 429) {
       const rawRa = preCheck.headers.get('retry-after') || preCheck.headers.get('x-ratelimit-reset-after');
+      const scope = preCheck.headers.get('x-ratelimit-scope') || 'unknown';
       const retryAfterSec = rawRa ? Number(rawRa) : null;
-      const waitSec = recordRateLimit(retryAfterSec, 'Sheriff gateway pre-check HTTP 429');
+      const waitSec = recordRateLimit(retryAfterSec, `Sheriff gateway pre-check HTTP 429 (Retry-After=${rawRa}, scope=${scope})`);
       console.error('================================================================');
-      console.error('[CẢNH BÁO RATE LIMIT 429]: IP của máy chủ Render đang bị Discord Cloudflare chặn!');
+      console.error(`[CẢNH BÁO RATE LIMIT 429]: IP của máy chủ Render đang bị Discord Cloudflare chặn! (Retry-After=${rawRa}s, scope=${scope})`);
       console.error(`Bot KHÔNG gọi thêm login() mà tạm nghỉ an toàn ${Math.round(waitSec)} giây trước khi thử lại.`);
-      console.error('GIẢI PHÁP TRIỆT ĐỂ: Tạo Web Service mới trên Render và chọn Region: Singapore hoặc Frankfurt.');
+      console.error('GIẢI PHÁP TRIỆT ĐỂ: Chuyển Render sang Region Singapore/Frankfurt hoặc cấu hình DISCORD_API_BASE.');
       console.error('================================================================');
       currentBotStatus = 'BLOCKED_BY_CLOUDFLARE_429';
       isConnecting = false;
@@ -335,6 +349,7 @@ async function initBot(intents, isFallback = false) {
       },
     },
     rest: {
+      api: DISCORD_API_BASE,
       timeout: 15000,
       retries: 1,
     },
@@ -460,6 +475,7 @@ async function initBot(intents, isFallback = false) {
   let timeoutId = null;
   try {
     const loginPromise = client.login(token);
+    loginPromise.catch(() => {});
     const timeoutPromise = new Promise((_, reject) => {
       timeoutId = setTimeout(
         () => reject(new Error('Discord Gateway không phản hồi sau 25 giây (Có thể do mạng hoặc Cloudflare rate limit 429)')),

@@ -8,8 +8,9 @@ import asyncio
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common_guard import (
+    apply_discord_api_base,
     clear_cooldown,
-    extract_retry_after,
+    extract_rate_limit_details,
     get_bot_proxy_kwargs,
     is_rate_limit_error,
     record_rate_limit,
@@ -229,6 +230,7 @@ async def async_main():
             return
 
     allow_privileged = True
+    apply_discord_api_base(logger)
     proxy_kwargs = get_bot_proxy_kwargs(logger)
     network_backoff = 30.0
 
@@ -264,10 +266,10 @@ async def async_main():
                 await wait_interruptible(900.0, stop_event)
         except discord.errors.HTTPException as exc:
             if is_rate_limit_error(exc):
-                retry_after = extract_retry_after(exc)
+                retry_after, scope, cf_ray = extract_rate_limit_details(exc)
                 wait_sec = record_rate_limit("Moderator", retry_after, str(exc))
                 logger.warning(
-                    f"[Moderator] ⚠️ Discord/Cloudflare giới hạn truy cập 429. "
+                    f"[Moderator] ⚠️ Discord/Cloudflare 429 (Retry-After={retry_after}s, scope={scope or 'unknown'}, cf-ray={cf_ray or '-'}). "
                     f"Ngủ an toàn {wait_sec:.0f}s (không crash-loop PM2) rồi tự thử lại."
                 )
                 await wait_interruptible(wait_sec, stop_event)

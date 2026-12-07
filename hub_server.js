@@ -170,7 +170,7 @@ const server = http.createServer((req, res) => {
     const rateLimitBanner = rateLimit.active
       ? `<div style="background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.45); color: #fde047; border-radius: 12px; padding: 14px 18px; margin-bottom: 22px; font-size: 0.92rem; line-height: 1.5;">
           ⚠️ <strong>Cloudflare Rate Limit 429 (IP Render dùng chung):</strong> Các bot đang tạm nghỉ an toàn thêm <strong>${rateLimit.remainingSeconds}s</strong> (lần thử #${rateLimit.attempts}, phát hiện bởi ${rateLimit.source}) để không spam API Discord.
-          <br><span style="color: #cbd5e1; font-size: 0.85rem;">💡 Mẹo khắc phục vĩnh viễn nếu tình trạng 429 lặp lại: Tạo Web Service mới trên Render chọn Region <strong>Singapore</strong> hoặc <strong>Frankfurt</strong>, hoặc thêm biến <code>BOT_PROXY</code>.</span>
+          <br><span style="color: #cbd5e1; font-size: 0.85rem;">💡 Giải pháp triệt để ngay lập tức: Chuyển Render sang Region <strong>Singapore</strong> / <strong>Frankfurt</strong> hoặc cấu hình <code>DISCORD_API_BASE</code> (Cloudflare Worker proxy miễn phí).</span>
         </div>`
       : '';
 

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+import re
 import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -10,8 +11,26 @@ from urllib.parse import unquote, urlparse
 
 import aiohttp
 import discord
+import discord.http
 
 COOLDOWN_FILE = os.path.join(tempfile.gettempdir(), "multibot_discord_429.json")
+
+
+def apply_discord_api_base(logger: Optional[logging.Logger] = None) -> Optional[str]:
+    """Định tuyến REST API của discord.py sang custom base URL (vd: Cloudflare Worker) nếu có DISCORD_API_BASE."""
+    raw = (os.getenv("DISCORD_API_BASE") or os.getenv("DISCORD_REST_PROXY") or "").strip().rstrip("/")
+    if not raw:
+        return None
+    if re.search(r"/v\d+$", raw):
+        base = raw
+    elif raw.endswith("/api"):
+        base = f"{raw}/v10"
+    else:
+        base = f"{raw}/api/v10"
+    discord.http.Route.BASE = base
+    if logger:
+        logger.info(f"[REST Proxy] Đã chuyển Discord REST API sang: {base}")
+    return base
 
 
 def sanitize_token(raw: Optional[str]) -> str:
@@ -102,7 +121,7 @@ def record_rate_limit(
     base_wait = min(90.0 * (2 ** min(attempts - 1, 3)), 900.0)
     wait_sec = base_wait
     if retry_after is not None and retry_after > 0:
-        wait_sec = max(base_wait, min(float(retry_after), 1800.0))
+        wait_sec = max(base_wait, min(float(retry_after), 3600.0))
 
     wait_sec += random.uniform(3.0, 12.0)
 
@@ -138,25 +157,37 @@ def clear_cooldown() -> None:
         pass
 
 
-def extract_retry_after(exc: BaseException) -> Optional[float]:
-    """Lấy giá trị Retry-After (giây) từ HTTPException hoặc aiohttp response."""
+def extract_rate_limit_details(exc: BaseException) -> Tuple[Optional[float], str, str]:
+    """Trích xuất (retry_after_sec, scope, cf_ray) từ HTTPException/response headers."""
+    retry_after: Optional[float] = None
     direct = getattr(exc, "retry_after", None)
     if direct is not None:
         try:
-            return float(direct)
+            retry_after = float(direct)
         except (TypeError, ValueError):
-            pass
+            retry_after = None
 
+    scope = ""
+    cf_ray = ""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
     if headers:
-        raw = headers.get("Retry-After") or headers.get("X-RateLimit-Reset-After")
-        if raw is not None:
-            try:
-                return float(raw)
-            except (TypeError, ValueError):
-                pass
-    return None
+        if retry_after is None:
+            raw = headers.get("Retry-After") or headers.get("X-RateLimit-Reset-After")
+            if raw is not None:
+                try:
+                    retry_after = float(raw)
+                except (TypeError, ValueError):
+                    pass
+        scope = str(headers.get("X-RateLimit-Scope") or "")
+        cf_ray = str(headers.get("CF-RAY") or headers.get("cf-ray") or "")
+    return retry_after, scope, cf_ray
+
+
+def extract_retry_after(exc: BaseException) -> Optional[float]:
+    """Lấy giá trị Retry-After (giây) từ HTTPException hoặc aiohttp response."""
+    retry_after, _, _ = extract_rate_limit_details(exc)
+    return retry_after
 
 
 def is_rate_limit_error(exc: BaseException) -> bool:

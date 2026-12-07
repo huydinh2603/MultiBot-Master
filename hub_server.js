@@ -73,25 +73,52 @@ function formatUptime(seconds) {
   return parts.join(' ');
 }
 
+// Read .env dynamically so /status and dashboard reflect live token updates
+function readDotEnvSnapshot() {
+  const envMap = {};
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return envMap;
+  try {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key) envMap[key] = val;
+    }
+  } catch {}
+  return envMap;
+}
+
 // Check configured tokens
 function getBotStatuses() {
-  const hasToken = (key) => !!process.env[key] && process.env[key].trim().length > 10;
+  const fileEnv = readDotEnvSnapshot();
+  const hasToken = (key) => {
+    const val = (process.env[key] && process.env[key].trim()) || (fileEnv[key] && fileEnv[key].trim()) || '';
+    return val.length > 10 && !val.startsWith('your_');
+  };
   return {
     autores: {
       name: 'AutoRes',
-      type: 'Python 3.12 (discord.py)',
+      type: 'Python 3 (discord.py)',
       description: 'Smart Auto-Response & Custom Commands',
-      configured: hasToken('TOKEN_AUTORES') || hasToken('DISCORD_BOT_TOKEN') || hasToken('DISCORD_TOKEN'),
+      configured: hasToken('TOKEN_AUTORES') || hasToken('AUTORES_TOKEN') || hasToken('DISCORD_BOT_TOKEN') || hasToken('DISCORD_TOKEN'),
     },
     voiceguard: {
       name: 'VoiceGuard',
-      type: 'Python 3.12 (discord.py[voice])',
+      type: 'Python 3 (discord.py[voice])',
       description: '24/7 Voice Keeper & Music Player (/play)',
       configured: hasToken('TOKEN_VOICEGUARD') || hasToken('VOICEGUARD_TOKEN') || hasToken('DISCORD_TOKEN'),
     },
     moderator: {
       name: 'Moderator',
-      type: 'Python 3.12 (discord.py)',
+      type: 'Python 3 (discord.py)',
       description: 'Automod, Tickets, Verification, Logging',
       configured: hasToken('TOKEN_MODERATOR') || hasToken('MODERATOR_TOKEN') || hasToken('DISCORD_TOKEN'),
     },
@@ -177,6 +204,18 @@ const server = http.createServer((req, res) => {
     const bots = getBotStatuses();
     const botKeys = Object.keys(bots);
     const configuredCount = botKeys.filter(k => bots[k].configured).length;
+    const totalMemMb = Math.round(os.totalmem() / 1024 / 1024);
+    const freeMemMb = Math.round(os.freemem() / 1024 / 1024);
+    const usedMemMb = Math.max(0, totalMemMb - freeMemMb);
+    const memMetricHtml = IS_RENDER
+      ? '~220 MB <span style="font-size: 0.9rem; color: var(--text-muted);">/ 512MB</span>'
+      : `${usedMemMb} MB <span style="font-size: 0.9rem; color: var(--text-muted);">/ ${totalMemMb} MB</span>`;
+    const subtitleText = IS_RENDER
+      ? '4 Server Bots on Render + Local Home Widget Dashboard'
+      : '4 Server Bots (Termux Debian PRoot) + Local Widget Dashboard';
+    const footerText = IS_RENDER
+      ? 'MultiBot-Master • Designed for Render.com Free Tier 512MB • Zero Downtime'
+      : 'MultiBot-Master • Running Locally on Android Termux Debian PRoot • Zero Rate-Limit';
     const rateLimit = getDiscordRateLimitStatus();
     const rateLimitBanner = rateLimit.active
       ? `<div style="background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.45); color: #fde047; border-radius: 12px; padding: 14px 18px; margin-bottom: 22px; font-size: 0.92rem; line-height: 1.5;">
@@ -367,7 +406,7 @@ const server = http.createServer((req, res) => {
   <div class="container">
     <header>
       <h1>MultiBot Orchestrator</h1>
-      <p class="subtitle">4 Server Bots on Render + Local Home Widget Dashboard</p>
+      <p class="subtitle">${subtitleText}</p>
     </header>
 
     ${rateLimitBanner}
@@ -386,8 +425,8 @@ const server = http.createServer((req, res) => {
         <div class="metric-val">${configuredCount} / 5</div>
       </div>
       <div class="metric-card">
-        <div class="metric-label">Dung Lượng RAM</div>
-        <div class="metric-val" style="color: #38bdf8;">~220 MB <span style="font-size: 0.9rem; color: var(--text-muted);">/ 512MB</span></div>
+        <div class="metric-label">${IS_RENDER ? 'Dung Lượng RAM' : 'RAM Thiết Bị'}</div>
+        <div class="metric-val" style="color: #38bdf8;">${memMetricHtml}</div>
       </div>
     </div>
 
@@ -416,7 +455,7 @@ const server = http.createServer((req, res) => {
     </div>
 
     <footer>
-      <p>MultiBot-Master • Designed for Render.com Free Tier 512MB • Zero Downtime</p>
+      <p>${footerText}</p>
     </footer>
   </div>
 </body>

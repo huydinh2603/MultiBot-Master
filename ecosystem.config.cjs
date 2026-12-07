@@ -58,7 +58,7 @@ const apps = [
     },
     restart_delay: 3000,
     max_restarts: 10,
-    max_memory_restart: '80M',
+    max_memory_restart: isRender ? '80M' : '120M',
   },
 
   // --------------------------------------------------------------------------
@@ -149,7 +149,7 @@ const apps = [
     },
     restart_delay: 15000,
     max_restarts: 10,
-    max_memory_restart: isRender ? '100M' : '140M',
+    max_memory_restart: isRender ? '100M' : '180M',
   },
 ];
 
@@ -173,6 +173,8 @@ if (includeWidget) {
     max_restarts: 10,
     max_memory_restart: isRender ? '100M' : '160M',
   });
+} else if (process.env.DISABLE_WIDGET === 'true') {
+  console.log(`[PM2 Config] Bỏ qua bot-widget trong PM2 (DISABLE_WIDGET=true — Widget chạy độc lập tại cổng ${widgetPort}).`);
 } else {
   console.log('[PM2 Config] Bỏ qua bot-widget trên Render (Widget đang chạy tại nhà). Đặt ENABLE_RENDER_WIDGET=true nếu muốn chạy trên Render.');
 }

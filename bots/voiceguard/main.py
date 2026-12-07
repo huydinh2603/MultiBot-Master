@@ -2,11 +2,25 @@ import os
 import sys
 import gc
 import re
+import random
+import signal
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from typing import Optional, List
 from dotenv import load_dotenv
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common_guard import (
+    clear_cooldown,
+    extract_retry_after,
+    get_bot_proxy_kwargs,
+    is_rate_limit_error,
+    record_rate_limit,
+    sanitize_token,
+    wait_for_shared_cooldown,
+    wait_interruptible,
+)
 
 try:
     import certifi
@@ -14,6 +28,7 @@ try:
 except ImportError:
     pass
 
+import aiohttp
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -23,8 +38,14 @@ from keep_alive import start_keep_alive
 # Load bien moi truong tu file .env neu co
 load_dotenv()
 
-TOKEN = os.getenv("VOICEGUARD_TOKEN") or os.getenv("VOICE_GUARD_TOKEN") or os.getenv("DISCORD_TOKEN")
+TOKEN = sanitize_token(
+    os.getenv("VOICEGUARD_TOKEN")
+    or os.getenv("TOKEN_VOICEGUARD")
+    or os.getenv("VOICE_GUARD_TOKEN")
+    or os.getenv("DISCORD_TOKEN")
+)
 VOICE_CHANNEL_ID = os.getenv("VOICEGUARD_CHANNEL_ID") or os.getenv("VOICE_CHANNEL_ID")
+STARTUP_DELAY = float(os.getenv("STARTUP_DELAY", "0"))
 
 # Cau hinh logging
 logging.basicConfig(
@@ -39,18 +60,28 @@ intents.voice_states = True
 intents.guilds = True
 intents.message_content = True
 
+
+def _build_raw_bot(enable_message_content: bool = True, proxy_kwargs: dict | None = None) -> commands.Bot:
+    bot_intents = discord.Intents.default()
+    bot_intents.voice_states = True
+    bot_intents.guilds = True
+    bot_intents.message_content = enable_message_content
+    return commands.Bot(
+        command_prefix="!",
+        intents=bot_intents,
+        max_messages=50,
+        chunk_guilds_at_startup=False,
+        **(proxy_kwargs or {}),
+    )
+
+
 # Gioi han RAM de tranh bi Render kill voi Exit Status 134 (cgroup 512MB limit)
-bot = commands.Bot(
-    command_prefix="!",
-    intents=intents,
-    max_messages=50,
-    chunk_guilds_at_startup=False,
-)
+bot = _build_raw_bot(enable_message_content=True)
 
 # Bien luu ID channel can giu 24/7
 target_channel_id = int(VOICE_CHANNEL_ID) if VOICE_CHANNEL_ID and str(VOICE_CHANNEL_ID).isdigit() else None
-connect_lock = asyncio.Lock()
-is_first_ready = True
+connect_lock: Optional[asyncio.Lock] = None
+commands_synced = False
 OPUS_SILENCE_FRAME = b'\xF8\xFF\xFE'
 
 # ---------------------------------------------------------------------------
@@ -364,6 +395,9 @@ def is_bot_in_target_channel(guild: discord.Guild, target_id: int) -> bool:
 
 async def connect_to_voice(channel: discord.VoiceChannel):
     """Ket noi hoac di chuyen bot den Voice Channel muc tieu an toan, chong giat/kick."""
+    global connect_lock
+    if connect_lock is None:
+        connect_lock = asyncio.Lock()
     async with connect_lock:
         guild = channel.guild
 
@@ -446,6 +480,10 @@ async def voice_watchdog():
     if not channel or not isinstance(channel, discord.VoiceChannel):
         try:
             channel = await bot.fetch_channel(target_channel_id)
+        except (discord.NotFound, discord.Forbidden):
+            logging.warning(f"[Watchdog] Không thể truy cập Voice Channel ID {target_channel_id}. Tạm tắt tự động giữ phòng.")
+            target_channel_id = None
+            return
         except Exception:
             return
 
@@ -463,411 +501,486 @@ async def before_voice_watchdog():
     await bot.wait_until_ready()
 
 
-@bot.event
-async def on_ready():
-    global is_first_ready, target_channel_id
-    logging.info(f"Bot da online voi ten: {bot.user} (ID: {bot.user.id})")
+def register_bot_handlers(target_bot: commands.Bot) -> commands.Bot:
+    """Đăng ký toàn bộ events và slash commands lên instance Bot mới."""
 
-    # Chi dong bo slash commands 1 lan duy nhat khi vua khoi dong
-    if is_first_ready:
-        try:
-            synced = await bot.tree.sync()
-            logging.info(f"Da dong bo {len(synced)} lenh slash.")
-        except Exception as e:
-            logging.error(f"Khong the dong bo slash command: {e}")
+    @target_bot.event
+    async def on_ready():
+        global commands_synced, target_channel_id
+        clear_cooldown()
+        logging.info(f"Bot da online voi ten: {target_bot.user} (ID: {target_bot.user.id})")
 
-    # Khoi dong cac vong lap giu ket noi neu chua chay
-    if not voice_keepalive.is_running():
-        voice_keepalive.start()
-    if not voice_watchdog.is_running():
-        voice_watchdog.start()
-
-    # Tu dong vao phong voice neu da cau hinh VOICE_CHANNEL_ID
-    if target_channel_id:
-        channel = bot.get_channel(target_channel_id)
-        if not channel:
+        # Chi dong bo slash commands 1 lan duy nhat khi thanh cong
+        if not commands_synced:
             try:
-                channel = await bot.fetch_channel(target_channel_id)
+                synced = await target_bot.tree.sync()
+                commands_synced = True
+                logging.info(f"Da dong bo {len(synced)} lenh slash.")
             except Exception as e:
-                logging.error(f"Khong the tim thay Voice Channel ID {target_channel_id}: {e}")
-                channel = None
+                logging.error(f"Khong the dong bo slash command: {e}")
 
-        if channel and isinstance(channel, discord.VoiceChannel):
-            if not is_bot_in_target_channel(channel.guild, channel.id):
-                await connect_to_voice(channel)
-            else:
-                logging.info(f"Bot da o san trong phong voice '{channel.name}', giu nguyen ket noi.")
-        else:
-            logging.warning(f"ID {target_channel_id} khong phai la Voice Channel hop le!")
+        # Khoi dong cac vong lap giu ket noi neu chua chay
+        if not voice_keepalive.is_running():
+            voice_keepalive.start()
+        if not voice_watchdog.is_running():
+            voice_watchdog.start()
 
-    is_first_ready = False
-
-
-@bot.event
-async def on_voice_state_update(member, before, after):
-    """Xu ly khi co su kien thay doi voice cua chinh bot."""
-    global target_channel_id
-    if member.id == bot.user.id and target_channel_id:
-        # Neu kenh khong thay doi (vi du: cap nhat mute/deaf), bo qua
-        if before.channel == after.channel:
-            return
-
-        logging.info(f"[VoiceState] Bot voice state thay doi: '{before.channel}' -> '{after.channel}'")
-
-        # Truong hop 1: Bot bi ngat ket noi (after.channel is None)
-        if after.channel is None:
-            logging.warning("Bot bi ngat ket noi khoi voice room. Cho 2 giay kiem tra trang thai...")
-            await asyncio.sleep(2)
-            channel = bot.get_channel(target_channel_id)
+        # Tu dong vao phong voice neu da cau hinh VOICE_CHANNEL_ID
+        if target_channel_id:
+            channel = target_bot.get_channel(target_channel_id)
             if not channel:
                 try:
-                    channel = await bot.fetch_channel(target_channel_id)
-                except Exception:
+                    channel = await target_bot.fetch_channel(target_channel_id)
+                except Exception as e:
+                    logging.error(f"Khong the tim thay Voice Channel ID {target_channel_id}: {e}")
                     channel = None
+
             if channel and isinstance(channel, discord.VoiceChannel):
-                if not is_bot_in_target_channel(channel.guild, target_channel_id):
-                    logging.info(f"Tien hanh ket noi lai vao '{channel.name}'...")
+                if not is_bot_in_target_channel(channel.guild, channel.id):
+                    await connect_to_voice(channel)
+                else:
+                    logging.info(f"Bot da o san trong phong voice '{channel.name}', giu nguyen ket noi.")
+            else:
+                logging.warning(f"ID {target_channel_id} khong phai la Voice Channel hop le!")
+
+    @target_bot.event
+    async def on_voice_state_update(member, before, after):
+        """Xu ly khi co su kien thay doi voice cua chinh bot."""
+        global target_channel_id
+        if target_bot.user and member.id == target_bot.user.id and target_channel_id:
+            # Neu kenh khong thay doi (vi du: cap nhat mute/deaf), bo qua
+            if before.channel == after.channel:
+                return
+
+            logging.info(f"[VoiceState] Bot voice state thay doi: '{before.channel}' -> '{after.channel}'")
+
+            # Truong hop 1: Bot bi ngat ket noi (after.channel is None)
+            if after.channel is None:
+                logging.warning("Bot bi ngat ket noi khoi voice room. Cho 2 giay kiem tra trang thai...")
+                await asyncio.sleep(2)
+                channel = target_bot.get_channel(target_channel_id)
+                if not channel:
+                    try:
+                        channel = await target_bot.fetch_channel(target_channel_id)
+                    except Exception:
+                        channel = None
+                if channel and isinstance(channel, discord.VoiceChannel):
+                    if not is_bot_in_target_channel(channel.guild, target_channel_id):
+                        logging.info(f"Tien hanh ket noi lai vao '{channel.name}'...")
+                        await connect_to_voice(channel)
+
+            # Truong hop 2: Bot bi ai do keo hoac he thong chuyen sang phong khac (vi du kenh AFK)
+            elif after.channel.id != target_channel_id:
+                logging.warning(f"Bot bi chuyen sang '{after.channel.name}'. Se chuyen lai phong chinh sau 2 giay...")
+                await asyncio.sleep(2)
+                channel = target_bot.get_channel(target_channel_id)
+                if not channel:
+                    try:
+                        channel = await target_bot.fetch_channel(target_channel_id)
+                    except Exception:
+                        channel = None
+                if channel and isinstance(channel, discord.VoiceChannel):
                     await connect_to_voice(channel)
 
-        # Truong hop 2: Bot bi ai do keo hoac he thong chuyen sang phong khac (vi du kenh AFK)
-        elif after.channel.id != target_channel_id:
-            logging.warning(f"Bot bi chuyen sang '{after.channel.name}'. Se chuyen lai phong chinh sau 2 giay...")
-            await asyncio.sleep(2)
-            channel = bot.get_channel(target_channel_id)
-            if not channel:
-                try:
-                    channel = await bot.fetch_channel(target_channel_id)
-                except Exception:
-                    channel = None
-            if channel and isinstance(channel, discord.VoiceChannel):
-                await connect_to_voice(channel)
+    # ==========================================================================
+    # SLASH COMMANDS (ÂM NHẠC & GIỮ PHÒNG)
+    # ==========================================================================
 
+    @target_bot.tree.command(name="play", description="Phát bài hát từ link YouTube, SoundCloud, MP3 trực tiếp hoặc tìm kiếm tên bài.")
+    @discord.app_commands.describe(link="Link bài hát (YouTube, SoundCloud, MP3) hoặc tên bài hát cần phát")
+    async def play_command(interaction: discord.Interaction, link: str):
+        global target_channel_id, music_queue
 
-# ==============================================================================
-# SLASH COMMANDS (ÂM NHẠC & GIỮ PHÒNG)
-# ==============================================================================
+        # 1. Đảm bảo bot đang hoặc sẽ vào đúng phòng voice
+        user_vc = interaction.user.voice.channel if (interaction.user.voice and interaction.user.voice.channel) else None
+        bot_vc = interaction.guild.voice_client if interaction.guild else None
 
-@bot.tree.command(name="play", description="Phát bài hát từ link YouTube, SoundCloud, MP3 trực tiếp hoặc tìm kiếm tên bài.")
-@discord.app_commands.describe(link="Link bài hát (YouTube, SoundCloud, MP3) hoặc tên bài hát cần phát")
-async def play_command(interaction: discord.Interaction, link: str):
-    global target_channel_id, music_queue
-
-    # 1. Đảm bảo bot đang hoặc sẽ vào đúng phòng voice
-    user_vc = interaction.user.voice.channel if (interaction.user.voice and interaction.user.voice.channel) else None
-    bot_vc = interaction.guild.voice_client if interaction.guild else None
-
-    if not bot_vc or not bot_vc.is_connected():
-        if user_vc:
-            target_channel_id = user_vc.id
-            await connect_to_voice(user_vc)
-            bot_vc = interaction.guild.voice_client
-        elif target_channel_id:
-            ch = bot.get_channel(target_channel_id)
-            if ch and isinstance(ch, discord.VoiceChannel):
-                await connect_to_voice(ch)
+        if not bot_vc or not bot_vc.is_connected():
+            if user_vc:
+                target_channel_id = user_vc.id
+                await connect_to_voice(user_vc)
                 bot_vc = interaction.guild.voice_client
-        else:
-            return await interaction.response.send_message(
-                "❌ Bạn cần ở trong một phòng Voice hoặc dùng `/join` trước để bot tham gia!",
-                ephemeral=True
+            elif target_channel_id:
+                ch = target_bot.get_channel(target_channel_id)
+                if ch and isinstance(ch, discord.VoiceChannel):
+                    await connect_to_voice(ch)
+                    bot_vc = interaction.guild.voice_client
+            else:
+                return await interaction.response.send_message(
+                    "❌ Bạn cần ở trong một phòng Voice hoặc dùng `/join` trước để bot tham gia!",
+                    ephemeral=True
+                )
+
+        await interaction.response.defer(ephemeral=False)
+
+        # 2. Trích xuất thông tin bài hát trong ThreadPool để không làm đơ bot
+        loop = asyncio.get_running_loop()
+        song = await loop.run_in_executor(
+            thread_pool,
+            lambda: extract_song_info(link, interaction.user.display_name)
+        )
+
+        if not song or not song.stream_url:
+            return await interaction.followup.send(
+                f"❌ Không thể tìm thấy hoặc trích xuất âm thanh từ liên kết: `{link}`\n"
+                "*Vui lòng kiểm tra lại liên kết hoặc thử dán link YouTube/SoundCloud công khai khác.*"
             )
 
-    await interaction.response.defer(ephemeral=False)
+        # 3. Thêm vào hàng đợi & xử lý phát
+        music_queue.append(song)
+        bot_vc = interaction.guild.voice_client
 
-    # 2. Trích xuất thông tin bài hát trong ThreadPool để không làm đơ bot
-    loop = asyncio.get_running_loop()
-    song = await loop.run_in_executor(
-        thread_pool,
-        lambda: extract_song_info(link, interaction.user.display_name)
-    )
+        if bot_vc and (bot_vc.is_playing() or bot_vc.is_paused()):
+            embed = discord.Embed(
+                title="📥 Đã Thêm Vào Hàng Đợi",
+                description=f"**[{song.title}]({song.web_url})**",
+                color=discord.Color.blue()
+            )
+            embed.add_field(name="Vị trí trong hàng đợi", value=f"`#{len(music_queue)}`", inline=True)
+            embed.add_field(name="Thời lượng", value=f"`{song.format_duration()}`", inline=True)
+            embed.add_field(name="Yêu cầu bởi", value=f"`{song.requester}`", inline=True)
+            if song.thumbnail:
+                embed.set_thumbnail(url=song.thumbnail)
+            await interaction.followup.send(embed=embed)
+        else:
+            await play_next_song()
+            embed = discord.Embed(
+                title="🎶 Đang Phát Bài Hát",
+                description=f"**[{song.title}]({song.web_url})**",
+                color=discord.Color.green()
+            )
+            embed.add_field(name="Thời lượng", value=f"`{song.format_duration()}`", inline=True)
+            embed.add_field(name="Yêu cầu bởi", value=f"`{song.requester}`", inline=True)
+            embed.add_field(name="Kênh Voice", value=f"`{bot_vc.channel.name if bot_vc and bot_vc.channel else 'Voice Channel'}`", inline=True)
+            if song.thumbnail:
+                embed.set_thumbnail(url=song.thumbnail)
+            await interaction.followup.send(embed=embed)
 
-    if not song or not song.stream_url:
-        return await interaction.followup.send(
-            f"❌ Không thể tìm thấy hoặc trích xuất âm thanh từ liên kết: `{link}`\n"
-            "*Vui lòng kiểm tra lại liên kết hoặc thử dán link YouTube/SoundCloud công khai khác.*"
-        )
+    @target_bot.tree.command(name="skip", description="Bỏ qua bài hát đang phát và chuyển sang bài kế tiếp.")
+    async def skip_command(interaction: discord.Interaction):
+        global current_song, skip_requested
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_connected():
+            return await interaction.response.send_message("❌ Bot hiện không ở trong phòng voice!", ephemeral=True)
 
-    # 3. Thêm vào hàng đợi & xử lý phát
-    music_queue.append(song)
-    bot_vc = interaction.guild.voice_client
+        if not vc.is_playing() and not vc.is_paused():
+            return await interaction.response.send_message("❌ Hiện tại không có bài hát nào đang phát để bỏ qua!", ephemeral=True)
 
-    if bot_vc and (bot_vc.is_playing() or bot_vc.is_paused()):
+        skipped = current_song.title if current_song else "Bài hát hiện tại"
+        skip_requested = True
+        vc.stop()
+        await interaction.response.send_message(f"⏭️ Đã bỏ qua: **{skipped}**")
+
+    @target_bot.tree.command(name="stop", description="Dừng phát nhạc và xóa toàn bộ bài hát trong hàng đợi.")
+    async def stop_command(interaction: discord.Interaction):
+        global music_queue, current_song, skip_requested
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_connected():
+            return await interaction.response.send_message("❌ Bot hiện không ở trong phòng voice!", ephemeral=True)
+
+        music_queue.clear()
+        current_song = None
+        skip_requested = True
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        await interaction.response.send_message("⏹️ Đã dừng phát nhạc và xóa toàn bộ danh sách chờ.")
+
+    @target_bot.tree.command(name="pause", description="Tạm dừng bài hát đang phát.")
+    async def pause_command(interaction: discord.Interaction):
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_playing():
+            return await interaction.response.send_message("❌ Không có bài hát nào đang phát để tạm dừng!", ephemeral=True)
+        vc.pause()
+        await interaction.response.send_message("⏸️ Đã tạm dừng phát nhạc.")
+
+    @target_bot.tree.command(name="resume", description="Tiếp tục phát bài hát đang tạm dừng.")
+    async def resume_command(interaction: discord.Interaction):
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_paused():
+            return await interaction.response.send_message("❌ Bài hát không ở trạng thái tạm dừng!", ephemeral=True)
+        vc.resume()
+        await interaction.response.send_message("▶️ Đã tiếp tục phát nhạc.")
+
+    @target_bot.tree.command(name="loop", description="Cài đặt chế độ lặp lại bài hát hoặc toàn bộ hàng đợi.")
+    @discord.app_commands.describe(mode="Chọn chế độ lặp lại mong muốn")
+    @discord.app_commands.choices(mode=[
+        discord.app_commands.Choice(name="➡️ Tắt lặp lại (Phát 1 lần duy nhất)", value="off"),
+        discord.app_commands.Choice(name="🔂 Lặp 1 bài (Phát lại bài hiện tại liên tục)", value="single"),
+        discord.app_commands.Choice(name="🔁 Lặp cả hàng đợi (Hết danh sách tự động lặp lại)", value="queue"),
+    ])
+    async def loop_command(interaction: discord.Interaction, mode: discord.app_commands.Choice[str]):
+        global loop_mode
+        loop_mode = mode.value
+        mode_descriptions = {
+            "off": "➡️ **Tắt lặp lại** — Bài hát phát 1 lần rồi kết thúc (hoặc giữ phòng im lặng khi hết nhạc).",
+            "single": "🔂 **Lặp lại 1 bài** — Bài hát hiện tại sẽ được phát đi phát lại liên tục không ngừng.",
+            "queue": "🔁 **Lặp cả hàng đợi** — Toàn bộ danh sách bài hát sẽ được phát tuần tự và tự động lặp lại vô tận."
+        }
+        await interaction.response.send_message(f"✅ Đã chuyển chế độ phát thành:\n{mode_descriptions.get(loop_mode, loop_mode)}")
+
+    @target_bot.tree.command(name="queue", description="Xem danh sách các bài hát đang chờ phát.")
+    async def queue_command(interaction: discord.Interaction):
+        embed = discord.Embed(title="📜 Danh Sách Hàng Đợi Âm Nhạc", color=discord.Color.purple())
+        if current_song:
+            embed.add_field(
+                name="▶️ Đang phát:",
+                value=f"**[{current_song.title}]({current_song.web_url})** | `{current_song.format_duration()}` (Bởi: `{current_song.requester}`)",
+                inline=False
+            )
+        else:
+            embed.add_field(name="▶️ Đang phát:", value="*Không có bài hát nào đang phát.*", inline=False)
+
+        if len(music_queue) > 0:
+            lines = []
+            for i, s in enumerate(music_queue[:10]):
+                lines.append(f"`#{i+1}.` [{s.title}]({s.web_url}) | `{s.format_duration()}` (Bởi: `{s.requester}`)")
+            q_str = "\n".join(lines)
+            if len(music_queue) > 10:
+                q_str += f"\n*...và còn {len(music_queue) - 10} bài khác nữa.*"
+            embed.add_field(name="⏳ Bài hát tiếp theo:", value=q_str, inline=False)
+        else:
+            embed.add_field(name="⏳ Hàng đợi:", value="*Hàng đợi đang trống. Dùng `/play <link>` để thêm bài hát!*", inline=False)
+
+        mode_display = {
+            "off": "➡️ Phát 1 lần",
+            "single": "🔂 Lặp 1 bài",
+            "queue": "🔁 Lặp cả hàng đợi"
+        }.get(loop_mode, "Tắt")
+        embed.set_footer(text=f"Chế độ lặp: {mode_display} • Dùng /loop để chuyển đổi")
+
+        await interaction.response.send_message(embed=embed)
+
+    @target_bot.tree.command(name="nowplaying", description="Xem thông tin chi tiết bài hát đang phát.")
+    async def np_command(interaction: discord.Interaction):
+        if not current_song:
+            return await interaction.response.send_message("❌ Hiện tại không có bài hát nào đang phát!", ephemeral=True)
+
+        mode_display = {
+            "off": "➡️ Phát 1 lần (Tắt lặp)",
+            "single": "🔂 Đang lặp lại bài này",
+            "queue": "🔁 Đang lặp theo danh sách chờ"
+        }.get(loop_mode, "Phát 1 lần")
+
         embed = discord.Embed(
-            title="📥 Đã Thêm Vào Hàng Đợi",
-            description=f"**[{song.title}]({song.web_url})**",
-            color=discord.Color.blue()
-        )
-        embed.add_field(name="Vị trí trong hàng đợi", value=f"`#{len(music_queue)}`", inline=True)
-        embed.add_field(name="Thời lượng", value=f"`{song.format_duration()}`", inline=True)
-        embed.add_field(name="Yêu cầu bởi", value=f"`{song.requester}`", inline=True)
-        if song.thumbnail:
-            embed.set_thumbnail(url=song.thumbnail)
-        await interaction.followup.send(embed=embed)
-    else:
-        await play_next_song()
-        embed = discord.Embed(
-            title="🎶 Đang Phát Bài Hát",
-            description=f"**[{song.title}]({song.web_url})**",
+            title="🎵 Đang Phát Hiện Tại",
+            description=f"**[{current_song.title}]({current_song.web_url})**",
             color=discord.Color.green()
         )
-        embed.add_field(name="Thời lượng", value=f"`{song.format_duration()}`", inline=True)
-        embed.add_field(name="Yêu cầu bởi", value=f"`{song.requester}`", inline=True)
-        embed.add_field(name="Kênh Voice", value=f"`{bot_vc.channel.name if bot_vc and bot_vc.channel else 'Voice Channel'}`", inline=True)
-        if song.thumbnail:
-            embed.set_thumbnail(url=song.thumbnail)
-        await interaction.followup.send(embed=embed)
+        embed.add_field(name="Thời lượng", value=f"`{current_song.format_duration()}`", inline=True)
+        embed.add_field(name="Yêu cầu bởi", value=f"`{current_song.requester}`", inline=True)
+        embed.add_field(name="Chế độ phát", value=f"`{mode_display}`", inline=True)
+        if current_song.thumbnail:
+            embed.set_thumbnail(url=current_song.thumbnail)
+        await interaction.response.send_message(embed=embed)
 
+    @target_bot.tree.command(name="volume", description="Điều chỉnh âm lượng phát nhạc (1 - 100%).")
+    @discord.app_commands.describe(percent="Mức âm lượng từ 1 đến 100")
+    async def volume_command(interaction: discord.Interaction, percent: int):
+        global current_volume
+        if percent < 1 or percent > 100:
+            return await interaction.response.send_message("❌ Âm lượng phải từ 1 đến 100%!", ephemeral=True)
 
-@bot.tree.command(name="skip", description="Bỏ qua bài hát đang phát và chuyển sang bài kế tiếp.")
-async def skip_command(interaction: discord.Interaction):
-    global current_song, skip_requested
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not vc or not vc.is_connected():
-        return await interaction.response.send_message("❌ Bot hiện không ở trong phòng voice!", ephemeral=True)
+        current_volume = percent / 100.0
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if vc and vc.source:
+            try:
+                vc.source.volume = current_volume
+            except Exception:
+                pass
+        await interaction.response.send_message(f"🔊 Đã điều chỉnh âm lượng thành: **{percent}%**")
 
-    if not vc.is_playing() and not vc.is_paused():
-        return await interaction.response.send_message("❌ Hiện tại không có bài hát nào đang phát để bỏ qua!", ephemeral=True)
+    @target_bot.tree.command(name="join", description="Yeu cau bot vao mot Voice Room va giu phong 24/7.")
+    @discord.app_commands.describe(channel="Voice room muon bot tham gia (de trong neu muon bot vao phong ban dang ngoi)")
+    async def join_command(interaction: discord.Interaction, channel: discord.VoiceChannel = None):
+        global target_channel_id
 
-    skipped = current_song.title if current_song else "Bài hát hiện tại"
-    skip_requested = True
-    vc.stop()
-    await interaction.response.send_message(f"⏭️ Đã bỏ qua: **{skipped}**")
+        # Neu khong truyen channel, lay phong cua nguoi goi lenh
+        if channel is None:
+            if interaction.user.voice and interaction.user.voice.channel:
+                channel = interaction.user.voice.channel
+            else:
+                await interaction.response.send_message(
+                    "❌ Ban can o trong mot Voice Channel hoac chon mot channel cu the!",
+                    ephemeral=True
+                )
+                return
 
+        await interaction.response.defer(ephemeral=False)
+        target_channel_id = channel.id
+        await connect_to_voice(channel)
+        await interaction.followup.send(f"✅ Da tham gia va se giu phong 24/7 tai: **{channel.name}**")
 
-@bot.tree.command(name="stop", description="Dừng phát nhạc và xóa toàn bộ bài hát trong hàng đợi.")
-async def stop_command(interaction: discord.Interaction):
-    global music_queue, current_song, skip_requested
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not vc or not vc.is_connected():
-        return await interaction.response.send_message("❌ Bot hiện không ở trong phòng voice!", ephemeral=True)
+    @target_bot.tree.command(name="leave", description="Yeu cau bot roi khoi Voice Room va tam dung giu phong.")
+    async def leave_command(interaction: discord.Interaction):
+        global target_channel_id, music_queue, current_song, skip_requested
+        guild = interaction.guild
+        voice_client = guild.voice_client
 
-    music_queue.clear()
-    current_song = None
-    skip_requested = True
-    if vc.is_playing() or vc.is_paused():
-        vc.stop()
-    await interaction.response.send_message("⏹️ Đã dừng phát nhạc và xóa toàn bộ danh sách chờ.")
+        music_queue.clear()
+        current_song = None
+        skip_requested = True
+        target_channel_id = None  # Huy muc tieu giu phong de watchdog khong vao lai
+        if voice_client:
+            await voice_client.disconnect(force=True)
+            await interaction.response.send_message("👋 Da roi khoi Voice Room va tat che do giu phong 24/7.")
+        elif guild.me.voice and guild.me.voice.channel:
+            await guild.me.move_to(None)
+            await interaction.response.send_message("👋 Da roi khoi Voice Room va tat che do giu phong 24/7.")
+        else:
+            await interaction.response.send_message("❌ Hien tai bot khong o trong phong voice nao.", ephemeral=True)
 
+    @target_bot.tree.command(name="status", description="Xem trang thai hien tai cua bot giu phong va phat nhac.")
+    async def status_command(interaction: discord.Interaction):
+        guild = interaction.guild
+        bot_voice = guild.me.voice if guild.me else None
+        current_ch = bot_voice.channel.name if bot_voice and bot_voice.channel else "Khong co"
+        target_ch = target_bot.get_channel(target_channel_id).name if target_channel_id and target_bot.get_channel(target_channel_id) else (str(target_channel_id) if target_channel_id else "Chua cau hinh")
+        latency = round(target_bot.latency * 1000)
+        is_in_room = bot_voice and bot_voice.channel and bot_voice.channel.id == target_channel_id
 
-@bot.tree.command(name="pause", description="Tạm dừng bài hát đang phát.")
-async def pause_command(interaction: discord.Interaction):
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not vc or not vc.is_playing():
-        return await interaction.response.send_message("❌ Không có bài hát nào đang phát để tạm dừng!", ephemeral=True)
-    vc.pause()
-    await interaction.response.send_message("⏸️ Đã tạm dừng phát nhạc.")
+        mode_display = {
+            "off": "Phát 1 lần (Tắt lặp)",
+            "single": "🔂 Lặp 1 bài",
+            "queue": "🔁 Lặp cả hàng đợi"
+        }.get(loop_mode, "Tắt")
 
-
-@bot.tree.command(name="resume", description="Tiếp tục phát bài hát đang tạm dừng.")
-async def resume_command(interaction: discord.Interaction):
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not vc or not vc.is_paused():
-        return await interaction.response.send_message("❌ Bài hát không ở trạng thái tạm dừng!", ephemeral=True)
-    vc.resume()
-    await interaction.response.send_message("▶️ Đã tiếp tục phát nhạc.")
-
-
-@bot.tree.command(name="loop", description="Cài đặt chế độ lặp lại bài hát hoặc toàn bộ hàng đợi.")
-@discord.app_commands.describe(mode="Chọn chế độ lặp lại mong muốn")
-@discord.app_commands.choices(mode=[
-    discord.app_commands.Choice(name="➡️ Tắt lặp lại (Phát 1 lần duy nhất)", value="off"),
-    discord.app_commands.Choice(name="🔂 Lặp 1 bài (Phát lại bài hiện tại liên tục)", value="single"),
-    discord.app_commands.Choice(name="🔁 Lặp cả hàng đợi (Hết danh sách tự động lặp lại)", value="queue"),
-])
-async def loop_command(interaction: discord.Interaction, mode: discord.app_commands.Choice[str]):
-    global loop_mode
-    loop_mode = mode.value
-    mode_descriptions = {
-        "off": "➡️ **Tắt lặp lại** — Bài hát phát 1 lần rồi kết thúc (hoặc giữ phòng im lặng khi hết nhạc).",
-        "single": "🔂 **Lặp lại 1 bài** — Bài hát hiện tại sẽ được phát đi phát lại liên tục không ngừng.",
-        "queue": "🔁 **Lặp cả hàng đợi** — Toàn bộ danh sách bài hát sẽ được phát tuần tự và tự động lặp lại vô tận."
-    }
-    await interaction.response.send_message(f"✅ Đã chuyển chế độ phát thành:\n{mode_descriptions.get(loop_mode, loop_mode)}")
-
-
-@bot.tree.command(name="queue", description="Xem danh sách các bài hát đang chờ phát.")
-async def queue_command(interaction: discord.Interaction):
-    embed = discord.Embed(title="📜 Danh Sách Hàng Đợi Âm Nhạc", color=discord.Color.purple())
-    if current_song:
+        embed = discord.Embed(
+            title="🤖 Trang Thai VoiceGuard 24/7 & Music Player",
+            color=discord.Color.green() if is_in_room else discord.Color.red()
+        )
+        embed.add_field(name="Phong dang o", value=f"`{current_ch}`", inline=True)
+        embed.add_field(name="Phong muc tieu (24/7)", value=f"`{target_ch}`", inline=True)
+        embed.add_field(name="Ping Bot", value=f"`{latency}ms`", inline=True)
         embed.add_field(
-            name="▶️ Đang phát:",
-            value=f"**[{current_song.title}]({current_song.web_url})** | `{current_song.format_duration()}` (Bởi: `{current_song.requester}`)",
+            name="Trang thai phat nhac",
+            value=f"Đang phát: **{current_song.title}**" if current_song else "Chế độ giữ phòng im lặng (Silence Keepalive) ✅",
             inline=False
         )
-    else:
-        embed.add_field(name="▶️ Đang phát:", value="*Không có bài hát nào đang phát.*", inline=False)
+        embed.add_field(
+            name="So bai trong hang doi",
+            value=f"`{len(music_queue)} bài`",
+            inline=True
+        )
+        embed.add_field(
+            name="Chế độ lặp",
+            value=f"`{mode_display}`",
+            inline=True
+        )
+        embed.set_footer(text="Hoạt động ổn định 24/7 • Hỗ trợ /play YouTube, SoundCloud, MP3")
 
-    if len(music_queue) > 0:
-        lines = []
-        for i, s in enumerate(music_queue[:10]):
-            lines.append(f"`#{i+1}.` [{s.title}]({s.web_url}) | `{s.format_duration()}` (Bởi: `{s.requester}`)")
-        q_str = "\n".join(lines)
-        if len(music_queue) > 10:
-            q_str += f"\n*...và còn {len(music_queue) - 10} bài khác nữa.*"
-        embed.add_field(name="⏳ Bài hát tiếp theo:", value=q_str, inline=False)
-    else:
-        embed.add_field(name="⏳ Hàng đợi:", value="*Hàng đợi đang trống. Dùng `/play <link>` để thêm bài hát!*", inline=False)
+        await interaction.response.send_message(embed=embed)
 
-    mode_display = {
-        "off": "➡️ Phát 1 lần",
-        "single": "🔂 Lặp 1 bài",
-        "queue": "🔁 Lặp cả hàng đợi"
-    }.get(loop_mode, "Tắt")
-    embed.set_footer(text=f"Chế độ lặp: {mode_display} • Dùng /loop để chuyển đổi")
-
-    await interaction.response.send_message(embed=embed)
+    return target_bot
 
 
-@bot.tree.command(name="nowplaying", description="Xem thông tin chi tiết bài hát đang phát.")
-async def np_command(interaction: discord.Interaction):
-    if not current_song:
-        return await interaction.response.send_message("❌ Hiện tại không có bài hát nào đang phát!", ephemeral=True)
-
-    mode_display = {
-        "off": "➡️ Phát 1 lần (Tắt lặp)",
-        "single": "🔂 Đang lặp lại bài này",
-        "queue": "🔁 Đang lặp theo danh sách chờ"
-    }.get(loop_mode, "Phát 1 lần")
-
-    embed = discord.Embed(
-        title="🎵 Đang Phát Hiện Tại",
-        description=f"**[{current_song.title}]({current_song.web_url})**",
-        color=discord.Color.green()
-    )
-    embed.add_field(name="Thời lượng", value=f"`{current_song.format_duration()}`", inline=True)
-    embed.add_field(name="Yêu cầu bởi", value=f"`{current_song.requester}`", inline=True)
-    embed.add_field(name="Chế độ phát", value=f"`{mode_display}`", inline=True)
-    if current_song.thumbnail:
-        embed.set_thumbnail(url=current_song.thumbnail)
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="volume", description="Điều chỉnh âm lượng phát nhạc (1 - 100%).")
-@discord.app_commands.describe(percent="Mức âm lượng từ 1 đến 100")
-async def volume_command(interaction: discord.Interaction, percent: int):
-    global current_volume
-    if percent < 1 or percent > 100:
-        return await interaction.response.send_message("❌ Âm lượng phải từ 1 đến 100%!", ephemeral=True)
-
-    current_volume = percent / 100.0
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if vc and vc.source:
-        try:
-            vc.source.volume = current_volume
-        except Exception:
-            pass
-    await interaction.response.send_message(f"🔊 Đã điều chỉnh âm lượng thành: **{percent}%**")
-
-
-@bot.tree.command(name="join", description="Yeu cau bot vao mot Voice Room va giu phong 24/7.")
-@discord.app_commands.describe(channel="Voice room muon bot tham gia (de trong neu muon bot vao phong ban dang ngoi)")
-async def join_command(interaction: discord.Interaction, channel: discord.VoiceChannel = None):
-    global target_channel_id
-
-    # Neu khong truyen channel, lay phong cua nguoi goi lenh
-    if channel is None:
-        if interaction.user.voice and interaction.user.voice.channel:
-            channel = interaction.user.voice.channel
-        else:
-            await interaction.response.send_message(
-                "❌ Ban can o trong mot Voice Channel hoac chon mot channel cu the!",
-                ephemeral=True
-            )
-            return
-
-    await interaction.response.defer(ephemeral=False)
-    target_channel_id = channel.id
-    await connect_to_voice(channel)
-    await interaction.followup.send(f"✅ Da tham gia va se giu phong 24/7 tai: **{channel.name}**")
-
-
-@bot.tree.command(name="leave", description="Yeu cau bot roi khoi Voice Room va tam dung giu phong.")
-async def leave_command(interaction: discord.Interaction):
-    global target_channel_id, music_queue, current_song, skip_requested
-    guild = interaction.guild
-    voice_client = guild.voice_client
-
-    music_queue.clear()
-    current_song = None
-    skip_requested = True
-    target_channel_id = None  # Huy muc tieu giu phong de watchdog khong vao lai
-    if voice_client:
-        await voice_client.disconnect(force=True)
-        await interaction.response.send_message("👋 Da roi khoi Voice Room va tat che do giu phong 24/7.")
-    elif guild.me.voice and guild.me.voice.channel:
-        await guild.me.move_to(None)
-        await interaction.response.send_message("👋 Da roi khoi Voice Room va tat che do giu phong 24/7.")
-    else:
-        await interaction.response.send_message("❌ Hien tai bot khong o trong phong voice nao.", ephemeral=True)
-
-
-@bot.tree.command(name="status", description="Xem trang thai hien tai cua bot giu phong va phat nhac.")
-async def status_command(interaction: discord.Interaction):
-    guild = interaction.guild
-    bot_voice = guild.me.voice if guild.me else None
-    current_ch = bot_voice.channel.name if bot_voice and bot_voice.channel else "Khong co"
-    target_ch = bot.get_channel(target_channel_id).name if target_channel_id and bot.get_channel(target_channel_id) else (str(target_channel_id) if target_channel_id else "Chua cau hinh")
-    latency = round(bot.latency * 1000)
-    is_in_room = bot_voice and bot_voice.channel and bot_voice.channel.id == target_channel_id
-
-    mode_display = {
-        "off": "Phát 1 lần (Tắt lặp)",
-        "single": "🔂 Lặp 1 bài",
-        "queue": "🔁 Lặp cả hàng đợi"
-    }.get(loop_mode, "Tắt")
-
-    embed = discord.Embed(
-        title="🤖 Trang Thai VoiceGuard 24/7 & Music Player",
-        color=discord.Color.green() if is_in_room else discord.Color.red()
-    )
-    embed.add_field(name="Phong dang o", value=f"`{current_ch}`", inline=True)
-    embed.add_field(name="Phong muc tieu (24/7)", value=f"`{target_ch}`", inline=True)
-    embed.add_field(name="Ping Bot", value=f"`{latency}ms`", inline=True)
-    embed.add_field(
-        name="Trang thai phat nhac",
-        value=f"Đang phát: **{current_song.title}**" if current_song else "Chế độ giữ phòng im lặng (Silence Keepalive) ✅",
-        inline=False
-    )
-    embed.add_field(
-        name="So bai trong hang doi",
-        value=f"`{len(music_queue)} bài`",
-        inline=True
-    )
-    embed.add_field(
-        name="Chế độ lặp",
-        value=f"`{mode_display}`",
-        inline=True
-    )
-    embed.set_footer(text="Hoạt động ổn định 24/7 • Hỗ trợ /play YouTube, SoundCloud, MP3")
-
-    await interaction.response.send_message(embed=embed)
-
-
-def main():
-    global bot
+async def async_main():
+    global bot, connect_lock
     if not TOKEN:
         logging.warning("[VoiceGuard] Chưa cấu hình VOICEGUARD_TOKEN hoặc DISCORD_TOKEN.")
         logging.warning("[VoiceGuard] Bot đang chuyển sang chế độ chờ (standby mode)...")
-        import time
         while True:
-            time.sleep(3600)
+            await asyncio.sleep(3600)
 
+    connect_lock = asyncio.Lock()
+    stop_event = asyncio.Event()
+
+    async def handle_stop() -> None:
+        logging.info("🛑 Shutdown signal received — stopping VoiceGuard bot...")
+        stop_event.set()
+        if voice_keepalive.is_running():
+            voice_keepalive.cancel()
+        if voice_watchdog.is_running():
+            voice_watchdog.cancel()
+        if bot is not None and not bot.is_closed():
+            await bot.close()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(handle_stop()))
+        except NotImplementedError:
+            pass
+
+    if STARTUP_DELAY > 0:
+        jitter = random.uniform(0.2, 2.0)
+        logging.info(f"[VoiceGuard] Chờ giãn nhịp khởi động {STARTUP_DELAY + jitter:.1f}s để tránh dồn request Discord...")
+        if await wait_interruptible(STARTUP_DELAY + jitter, stop_event):
+            return
+
+    allow_message_content = True
+    proxy_kwargs = get_bot_proxy_kwargs(logging.getLogger("VoiceGuard"))
+    network_backoff = 30.0
+
+    while not stop_event.is_set():
+        if await wait_for_shared_cooldown("VoiceGuard", logging.getLogger("VoiceGuard"), stop_event, stagger_sec=STARTUP_DELAY):
+            break
+
+        bot = register_bot_handlers(
+            _build_raw_bot(enable_message_content=allow_message_content, proxy_kwargs=proxy_kwargs)
+        )
+        should_exit = False
+
+        try:
+            logging.info("logging in using static token")
+            async with bot:
+                network_backoff = 30.0
+                await bot.start(TOKEN)
+            if stop_event.is_set():
+                should_exit = True
+            else:
+                logging.warning("[VoiceGuard] Phiên kết nối Discord vừa đóng. Sẽ kết nối lại sau 15 giây...")
+                await wait_interruptible(15.0, stop_event)
+        except discord.LoginFailure:
+            logging.error("[VoiceGuard] ❌ Token Discord không hợp lệ! Chuyển sang standby để tránh vòng lặp restart.")
+            while not stop_event.is_set():
+                await wait_interruptible(3600.0, stop_event)
+            should_exit = True
+        except discord.errors.PrivilegedIntentsRequired:
+            if allow_message_content:
+                logging.warning("⚠️ Message Content Intent chua duoc bat tren Discord Developer Portal. Tu dong fallback de bot van hoat dong...")
+                allow_message_content = False
+                await wait_interruptible(3.0, stop_event)
+            else:
+                logging.error("[VoiceGuard] ❌ Không thể khởi động do thiếu Intents. Chờ 15 phút trước khi thử lại...")
+                await wait_interruptible(900.0, stop_event)
+        except discord.errors.HTTPException as exc:
+            if is_rate_limit_error(exc):
+                retry_after = extract_retry_after(exc)
+                wait_sec = record_rate_limit("VoiceGuard", retry_after, str(exc))
+                logging.warning(
+                    f"[VoiceGuard] ⚠️ Discord/Cloudflare giới hạn truy cập 429. "
+                    f"Ngủ an toàn {wait_sec:.0f}s (không crash-loop PM2) rồi tự thử lại."
+                )
+                await wait_interruptible(wait_sec, stop_event)
+            else:
+                logging.error(f"[VoiceGuard] Lỗi HTTP Discord ({exc.status}): {exc}. Thử lại sau {network_backoff:.0f}s...")
+                await wait_interruptible(network_backoff, stop_event)
+                network_backoff = min(network_backoff * 2, 300.0)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logging.warning(f"[VoiceGuard] Lỗi mạng khi kết nối Discord: {exc}. Thử lại sau {network_backoff:.0f}s...")
+            await wait_interruptible(network_backoff, stop_event)
+            network_backoff = min(network_backoff * 2, 300.0)
+        except Exception as exc:
+            logging.error(f"[VoiceGuard] Lỗi không mong đợi: {exc}. Thử lại sau {network_backoff:.0f}s...", exc_info=True)
+            await wait_interruptible(network_backoff, stop_event)
+            network_backoff = min(network_backoff * 2, 300.0)
+        finally:
+            if voice_keepalive.is_running():
+                voice_keepalive.cancel()
+            if voice_watchdog.is_running():
+                voice_watchdog.cancel()
+
+        if should_exit:
+            break
+
+
+def main():
     # Khoi dong Web Server mini de Render / Koyeb / UptimeRobot giu ket noi
     start_keep_alive()
-
-    # Khoi chay Bot
     try:
-        bot.run(TOKEN)
-    except discord.errors.PrivilegedIntentsRequired:
-        logging.warning("⚠️ Message Content Intent chua duoc bat tren Discord Developer Portal. Tu dong fallback de bot van hoat dong...")
-        intents.message_content = False
-        bot = commands.Bot(
-            command_prefix="!",
-            intents=intents,
-            max_messages=50,
-            chunk_guilds_at_startup=False,
-        )
-        bot.run(TOKEN)
+        asyncio.run(async_main())
+    except KeyboardInterrupt:
+        logging.info("VoiceGuard stopped via KeyboardInterrupt.")
 
 
 if __name__ == "__main__":

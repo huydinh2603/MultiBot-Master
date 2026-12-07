@@ -1,10 +1,23 @@
 import os
 import sys
 import gc
+import random
 import signal
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common_guard import (
+    clear_cooldown,
+    extract_retry_after,
+    get_bot_proxy_kwargs,
+    is_rate_limit_error,
+    record_rate_limit,
+    sanitize_token,
+    wait_for_shared_cooldown,
+    wait_interruptible,
+)
 
 import certifi
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -12,6 +25,7 @@ os.environ["SSL_CERT_FILE"] = certifi.where()
 from dotenv import load_dotenv
 import discord
 from discord.ext import commands, tasks
+import aiohttp
 from aiohttp import web
 from database import DatabaseManager
 
@@ -37,18 +51,24 @@ logger = logging.getLogger("DiscordBot.Main")
 # Configuration
 # ---------------------------------------------------------------------------
 load_dotenv()
-BOT_TOKEN = os.getenv("AUTORES_TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
+BOT_TOKEN = sanitize_token(
+    os.getenv("AUTORES_TOKEN")
+    or os.getenv("TOKEN_AUTORES")
+    or os.getenv("DISCORD_BOT_TOKEN")
+    or os.getenv("DISCORD_TOKEN")
+)
 COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!")
 PORT = int(os.getenv("PORT", "8080"))
+STARTUP_DELAY = float(os.getenv("STARTUP_DELAY", "0"))
 
 
 class CustomCommandsBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, allow_privileged: bool = True, proxy_kwargs: dict | None = None):
         intents = discord.Intents.default()
         intents.guilds = True
-        intents.members = True
+        intents.members = allow_privileged
         intents.messages = True
-        intents.message_content = True
+        intents.message_content = allow_privileged
         super().__init__(
             command_prefix=COMMAND_PREFIX,
             intents=intents,
@@ -68,6 +88,7 @@ class CustomCommandsBot(commands.Bot):
                 name=f"{COMMAND_PREFIX}setup | {COMMAND_PREFIX}addcmd",
             ),
             status=discord.Status.online,
+            **(proxy_kwargs or {}),
         )
         self.db = DatabaseManager()
 
@@ -77,6 +98,7 @@ class CustomCommandsBot(commands.Bot):
         logger.info("Extension cogs.custom_cmds loaded.")
 
     async def on_ready(self):
+        clear_cooldown()
         logger.info(
             f"Bot online: {self.user} (ID: {self.user.id}) "
             f"| Guilds: {len(self.guilds)} | Port: {PORT}"
@@ -165,42 +187,121 @@ async def main():
         while True:
             await asyncio.sleep(3600)
 
-    bot = CustomCommandsBot()
+    stop_event = asyncio.Event()
+    active_bot: CustomCommandsBot | None = None
     web_runner: web.AppRunner | None = None
+    status_holder: dict = {"bot": None}
 
-    async def graceful_shutdown() -> None:
-        """Cleanup routine triggered by SIGTERM/SIGINT."""
-        logger.info("🛑 Shutdown signal received — stopping bot...")
+    async def handle_stop() -> None:
+        logger.info("🛑 Shutdown signal received — stopping AutoRes bot...")
+        stop_event.set()
         if memory_watchdog.is_running():
-            memory_watchdog.stop()
-        if not bot.is_closed():
-            await bot.close()
+            memory_watchdog.cancel()
+        if active_bot is not None and not active_bot.is_closed():
+            await active_bot.close()
 
-    # Register OS signal handlers (SIGTERM from Render, SIGINT from Ctrl+C)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            loop.add_signal_handler(
-                sig,
-                lambda: asyncio.create_task(graceful_shutdown()),
-            )
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(handle_stop()))
         except NotImplementedError:
-            # Windows does not support add_signal_handler on ProactorEventLoop
             pass
 
+    if not os.getenv("DISABLE_KEEP_ALIVE") and not os.getenv("ORCHESTRATOR"):
+        # Web keepalive server chạy bền vững kể cả khi bot đang backoff 429
+        class _BotProxy:
+            @property
+            def user(self):
+                b = status_holder.get("bot")
+                return b.user if b else None
+
+            @property
+            def guilds(self):
+                b = status_holder.get("bot")
+                return b.guilds if b else []
+
+        web_runner = await create_keepalive_web_server(_BotProxy())  # type: ignore[arg-type]
+    else:
+        logger.info("Internal keepalive server disabled (managed by Multi-Bot Orchestrator).")
+
+    if STARTUP_DELAY > 0:
+        jitter = random.uniform(0.2, 2.0)
+        logger.info(f"[AutoRes] Chờ giãn nhịp khởi động {STARTUP_DELAY + jitter:.1f}s để tránh dồn request Discord...")
+        if await wait_interruptible(STARTUP_DELAY + jitter, stop_event):
+            if web_runner is not None:
+                await web_runner.cleanup()
+            return
+
+    allow_privileged = True
+    proxy_kwargs = get_bot_proxy_kwargs(logger)
+    network_backoff = 30.0
+
     try:
-        async with bot:
-            if not os.getenv("DISABLE_KEEP_ALIVE") and not os.getenv("ORCHESTRATOR"):
-                web_runner = await create_keepalive_web_server(bot)
-            else:
-                logger.info("Internal keepalive server disabled (managed by Multi-Bot Orchestrator).")
-            await bot.start(BOT_TOKEN)
+        while not stop_event.is_set():
+            if await wait_for_shared_cooldown("AutoRes", logger, stop_event, stagger_sec=STARTUP_DELAY):
+                break
+
+            active_bot = CustomCommandsBot(allow_privileged=allow_privileged, proxy_kwargs=proxy_kwargs)
+            status_holder["bot"] = active_bot
+            should_exit = False
+
+            try:
+                async with active_bot:
+                    network_backoff = 30.0
+                    await active_bot.start(BOT_TOKEN)
+                if stop_event.is_set():
+                    should_exit = True
+                else:
+                    logger.warning("[AutoRes] Phiên kết nối Discord vừa đóng. Sẽ kết nối lại sau 15 giây...")
+                    await wait_interruptible(15.0, stop_event)
+            except discord.LoginFailure:
+                logger.error("[AutoRes] ❌ Token Discord không hợp lệ! Chuyển sang standby để tránh vòng lặp restart.")
+                while not stop_event.is_set():
+                    await wait_interruptible(3600.0, stop_event)
+                should_exit = True
+            except discord.errors.PrivilegedIntentsRequired:
+                if allow_privileged:
+                    logger.warning("[AutoRes] ⚠️ Thiếu Privileged Intents trên Portal, tự động chuyển về intents cơ bản...")
+                    allow_privileged = False
+                    await wait_interruptible(3.0, stop_event)
+                else:
+                    logger.error("[AutoRes] ❌ Không thể khởi động do thiếu Intents. Chờ 15 phút trước khi thử lại...")
+                    await wait_interruptible(900.0, stop_event)
+            except discord.errors.HTTPException as exc:
+                if is_rate_limit_error(exc):
+                    retry_after = extract_retry_after(exc)
+                    wait_sec = record_rate_limit("AutoRes", retry_after, str(exc))
+                    logger.warning(
+                        f"[AutoRes] ⚠️ Discord/Cloudflare giới hạn truy cập 429. "
+                        f"Ngủ an toàn {wait_sec:.0f}s (không crash-loop PM2) rồi tự thử lại. "
+                        "(Mẹo: nếu IP Render bị chặn lâu, hãy chuyển Region sang Singapore hoặc Frankfurt)"
+                    )
+                    await wait_interruptible(wait_sec, stop_event)
+                else:
+                    logger.error(f"[AutoRes] Lỗi HTTP Discord ({exc.status}): {exc}. Thử lại sau {network_backoff:.0f}s...")
+                    await wait_interruptible(network_backoff, stop_event)
+                    network_backoff = min(network_backoff * 2, 300.0)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning(f"[AutoRes] Lỗi mạng khi kết nối Discord: {exc}. Thử lại sau {network_backoff:.0f}s...")
+                await wait_interruptible(network_backoff, stop_event)
+                network_backoff = min(network_backoff * 2, 300.0)
+            finally:
+                if memory_watchdog.is_running():
+                    memory_watchdog.cancel()
+                try:
+                    await active_bot.db.close()
+                except Exception:
+                    pass
+                status_holder["bot"] = None
+                active_bot = None
+                logger.info("✅ Cleanup complete.")
+
+            if should_exit:
+                break
     finally:
         if web_runner is not None:
             await web_runner.cleanup()
             logger.info("Web server stopped.")
-        await bot.db.close()
-        logger.info("✅ Cleanup complete.")
 
 
 if __name__ == "__main__":

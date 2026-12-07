@@ -9,6 +9,7 @@ import { Client, Collection, Events, GatewayIntentBits, MessageFlags, Options } 
 import dotenv from 'dotenv';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { handleChatMessage } from './services/economy.js';
@@ -17,14 +18,18 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const COOLDOWN_FILE = path.join(os.tmpdir(), 'multibot_discord_429.json');
+const STARTUP_DELAY_SEC = Math.max(0, Number(process.env.STARTUP_DELAY || 0) || 0);
 
 // Biến lưu trạng thái chẩn đoán hệ thống
 let currentBotStatus = 'INITIALIZING';
 let lastLoginError = null;
 let activeClient = null;
+let hasSyncedCommands = false;
+let networkFailureCount = 0;
 
 // Xử lý và làm sạch Token tránh lỗi người dùng copy dính khoảng trắng hoặc dấu ngoặc kép
-let token = process.env.SHERIFF_TOKEN || process.env.DISCORD_TOKEN;
+let token = process.env.SHERIFF_TOKEN || process.env.TOKEN_SHERIFF || process.env.DISCORD_TOKEN;
 if (!token) {
   console.log('[Sheriff] Chưa cấu hình SHERIFF_TOKEN hoặc DISCORD_TOKEN trong biến môi trường.');
   console.log('[Sheriff] Bot đang ở chế độ chờ (standby mode)...');
@@ -154,21 +159,104 @@ for (const file of commandFiles) {
 }
 
 /**
- * Quản lý trạng thái kết nối và tự động thử lại
+ * Quản lý trạng thái kết nối và cơ chế chống 429 dùng chung
  */
 let isConnecting = false;
 let reconnectTimer = null;
 
-function scheduleReconnect(intents, isFallback = false) {
+function readSharedCooldown() {
+  try {
+    if (fs.existsSync(COOLDOWN_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(COOLDOWN_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (e) {
+    // Ignore malformed/racing file reads
+  }
+  return {};
+}
+
+function getRemainingCooldownMs() {
+  const state = readSharedCooldown();
+  const blockedUntilSec = Number(state.blocked_until || 0);
+  const remMs = blockedUntilSec * 1000 - Date.now();
+  return { remainingMs: Math.max(0, remMs), state };
+}
+
+function recordRateLimit(retryAfterSec = null, reason = '') {
+  const nowSec = Date.now() / 1000;
+  const prev = readSharedCooldown();
+  const prevUpdated = Number(prev.updated_at || 0);
+  const prevUntil = Number(prev.blocked_until || 0);
+  const prevAttempts = Number(prev.attempts || 0);
+
+  if (prevUntil > nowSec + 15 && (nowSec - prevUpdated) < 10) {
+    return Math.max(15, prevUntil - nowSec);
+  }
+
+  const attempts = (nowSec - prevUpdated) > 2700 ? 1 : (prevAttempts + 1);
+  const baseWait = Math.min(90 * Math.pow(2, Math.min(attempts - 1, 3)), 900);
+  let waitSec = baseWait;
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    waitSec = Math.max(baseWait, Math.min(retryAfterSec, 1800));
+  }
+  waitSec += 3 + Math.random() * 9;
+
+  const payload = {
+    blocked_until: nowSec + waitSec,
+    attempts,
+    source: 'Sheriff',
+    retry_after: Number.isFinite(retryAfterSec) ? Math.round(retryAfterSec * 100) / 100 : null,
+    wait_seconds: Math.round(waitSec * 10) / 10,
+    reason: String(reason || '').slice(0, 300),
+    updated_at: nowSec,
+  };
+
+  const tmpPath = `${COOLDOWN_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+    fs.renameSync(tmpPath, COOLDOWN_FILE);
+  } catch (e) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+  return waitSec;
+}
+
+function clearSharedCooldown() {
+  try {
+    if (fs.existsSync(COOLDOWN_FILE)) fs.unlinkSync(COOLDOWN_FILE);
+  } catch {}
+}
+
+function safeDestroyClient(client) {
+  if (!client) return;
+  try {
+    client.removeAllListeners();
+    if (client.rest && typeof client.rest.removeAllListeners === 'function') {
+      client.rest.removeAllListeners();
+    }
+    client.destroy();
+  } catch (e) {
+    // Ignored
+  }
+  if (activeClient === client) {
+    activeClient = null;
+  }
+}
+
+function scheduleReconnect(intents, isFallback = false, delayMs = 30000) {
   if (reconnectTimer) return;
-  console.log('[Discord] Sẽ tự động thử kết nối lại sau 30 giây...');
+  const safeDelay = Math.max(5000, Math.round(delayMs));
+  console.log(`[Discord] Sẽ tự động thử kết nối lại sau ${Math.round(safeDelay / 1000)} giây...`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (!activeClient || !activeClient.isReady()) {
       console.log('[Discord] Bắt đầu tự động kết nối lại...');
       initBot(intents, isFallback);
     }
-  }, 30000);
+  }, safeDelay);
 }
 
 /**
@@ -184,6 +272,20 @@ async function initBot(intents, isFallback = false) {
     return;
   }
 
+  // Kiểm tra cooldown 429 dùng chung trước khi tạo Client hoặc gọi bất kỳ request nào tới Discord
+  const { remainingMs, state } = getRemainingCooldownMs();
+  if (remainingMs > 0) {
+    const staggerMs = ((STARTUP_DELAY_SEC % 25) * 1000) + 500 + Math.random() * 2500;
+    const waitMs = remainingMs + staggerMs;
+    currentBotStatus = 'COOLDOWN_429';
+    console.warn(
+      `[Sheriff] ⏳ Đang tạm nghỉ chống Cloudflare 429 (nguồn: ${state.source || 'Bot'}). ` +
+      `Chờ ${Math.round(waitMs / 1000)}s trước khi kết nối lại (không spam API)...`
+    );
+    scheduleReconnect(intents, isFallback, waitMs);
+    return;
+  }
+
   isConnecting = true;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -191,12 +293,28 @@ async function initBot(intents, isFallback = false) {
   }
 
   if (activeClient) {
-    try {
-      activeClient.removeAllListeners();
-      activeClient.destroy();
-    } catch (e) {
-      // Ignored
+    safeDestroyClient(activeClient);
+  }
+
+  // Kiểm tra nhanh tình trạng rate limit từ Discord trước khi khởi tạo Client
+  try {
+    const preCheck = await fetch('https://discord.com/api/v10/gateway', { signal: AbortSignal.timeout(5000) });
+    if (preCheck.status === 429) {
+      const rawRa = preCheck.headers.get('retry-after') || preCheck.headers.get('x-ratelimit-reset-after');
+      const retryAfterSec = rawRa ? Number(rawRa) : null;
+      const waitSec = recordRateLimit(retryAfterSec, 'Sheriff gateway pre-check HTTP 429');
+      console.error('================================================================');
+      console.error('[CẢNH BÁO RATE LIMIT 429]: IP của máy chủ Render đang bị Discord Cloudflare chặn!');
+      console.error(`Bot KHÔNG gọi thêm login() mà tạm nghỉ an toàn ${Math.round(waitSec)} giây trước khi thử lại.`);
+      console.error('GIẢI PHÁP TRIỆT ĐỂ: Tạo Web Service mới trên Render và chọn Region: Singapore hoặc Frankfurt.');
+      console.error('================================================================');
+      currentBotStatus = 'BLOCKED_BY_CLOUDFLARE_429';
+      isConnecting = false;
+      scheduleReconnect(intents, isFallback, waitSec * 1000);
+      return;
     }
+  } catch (e) {
+    // Bỏ qua lỗi timeout kiểm tra
   }
 
   const client = new Client({
@@ -218,14 +336,21 @@ async function initBot(intents, isFallback = false) {
     },
     rest: {
       timeout: 15000,
-      retries: 2,
+      retries: 1,
     },
   });
   activeClient = client;
   client.commands = commands;
 
+  let sawGlobalRateLimit = false;
+  let rateLimitRetryAfterSec = null;
+
   client.rest.on('rateLimited', info => {
     console.warn(`[Discord REST RateLimit] Rate limited: reset in ${info.timeToReset}ms, global: ${info.global}`);
+    if (info.global) {
+      sawGlobalRateLimit = true;
+      rateLimitRetryAfterSec = Math.ceil((info.timeToReset || 60000) / 1000);
+    }
   });
 
   client.on('error', err => {
@@ -237,11 +362,12 @@ async function initBot(intents, isFallback = false) {
   client.on('shardDisconnect', (event, shardId) => {
     console.warn(`[Discord Shard ${shardId}] Mất kết nối Gateway:`, event);
     currentBotStatus = 'DISCONNECTED';
-    scheduleReconnect(intents, isFallback);
+    scheduleReconnect(intents, isFallback, 15000);
   });
   client.on('shardResume', (shardId, replayedEvents) => {
     console.log(`[Discord Shard ${shardId}] Đã khôi phục kết nối thành công! (${replayedEvents} sự kiện)`);
     currentBotStatus = 'ONLINE';
+    networkFailureCount = 0;
   });
 
   client.on('debug', info => {
@@ -252,8 +378,11 @@ async function initBot(intents, isFallback = false) {
   // Ready event
   client.once(Events.ClientReady, async () => {
     isConnecting = false;
+    networkFailureCount = 0;
     currentBotStatus = 'ONLINE';
     lastLoginError = null;
+    clearSharedCooldown();
+
     console.log(`=============================================`);
     console.log(`Sheriff Bot đã ONLINE thành công!`);
     console.log(`Tên Bot: ${client.user.tag} (ID: ${client.user.id})`);
@@ -268,26 +397,29 @@ async function initBot(intents, isFallback = false) {
     }
     console.log(`=============================================`);
 
-    // Tự động đồng bộ Slash Commands
-    try {
-      const commandsData = client.commands.map(cmd => cmd.data.toJSON());
-      const guildId = process.env.GUILD_ID?.trim();
+    // Tự động đồng bộ Slash Commands 1 lần mỗi tiến trình
+    if (!hasSyncedCommands) {
+      try {
+        const commandsData = client.commands.map(cmd => cmd.data.toJSON());
+        const guildId = process.env.GUILD_ID?.trim();
 
-      if (guildId) {
-        const guild = client.guilds.cache.get(guildId);
-        if (guild) {
-          await guild.commands.set(commandsData);
-          console.log(`[Slash Commands] Đã đồng bộ ${commandsData.length} lệnh tới Guild: ${guild.name}`);
+        if (guildId) {
+          const guild = client.guilds.cache.get(guildId);
+          if (guild) {
+            await guild.commands.set(commandsData);
+            console.log(`[Slash Commands] Đã đồng bộ ${commandsData.length} lệnh tới Guild: ${guild.name}`);
+          } else {
+            await client.application.commands.set(commandsData);
+            console.log(`[Slash Commands] Đã đồng bộ ${commandsData.length} lệnh toàn cầu (Global)`);
+          }
         } else {
           await client.application.commands.set(commandsData);
           console.log(`[Slash Commands] Đã đồng bộ ${commandsData.length} lệnh toàn cầu (Global)`);
         }
-      } else {
-        await client.application.commands.set(commandsData);
-        console.log(`[Slash Commands] Đã đồng bộ ${commandsData.length} lệnh toàn cầu (Global)`);
+        hasSyncedCommands = true;
+      } catch (error) {
+        console.error('[Slash Commands] Lỗi khi tự động đồng bộ lệnh:', error);
       }
-    } catch (error) {
-      console.error('[Slash Commands] Lỗi khi tự động đồng bộ lệnh:', error);
     }
   });
 
@@ -323,36 +455,30 @@ async function initBot(intents, isFallback = false) {
     }
   });
 
-  // Kiểm tra trước kết nối tới Discord API để phát hiện lỗi Cloudflare 429 Rate Limit
-  try {
-    const preCheck = await fetch('https://discord.com/api/v10/gateway', { signal: AbortSignal.timeout(4000) });
-    if (preCheck.status === 429) {
-      console.error('================================================================');
-      console.error('[CẢNH BÁO RATE LIMIT 429]: IP của máy chủ Render đang bị Discord Cloudflare chặn!');
-      console.error('Bot KHÔNG THỂ kết nối Discord Gateway từ dải IP này.');
-      console.error('GIẢI PHÁP: Tạo Web Service mới trên Render và chọn Region: Singapore hoặc Frankfurt.');
-      console.error('================================================================');
-      currentBotStatus = 'BLOCKED_BY_CLOUDFLARE_429';
-    }
-  } catch (e) {
-    // Bỏ qua lỗi timeout kiểm tra
-  }
-
-  // Kết nối tới Gateway với Timeout bảo vệ
+  // Kết nối tới Gateway với Timeout bảo vệ & dọn dẹp Client nếu thất bại
   console.log(`[Discord] Đang kết nối tới Discord Gateway (Chế độ: ${isFallback ? 'Cơ bản' : 'Đầy đủ'})...`);
+  let timeoutId = null;
   try {
     const loginPromise = client.login(token);
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Discord Gateway không phản hồi sau 15 giây (Có thể do mạng hoặc Cloudflare rate limit)')), 15000)
-    );
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(
+        () => reject(new Error('Discord Gateway không phản hồi sau 25 giây (Có thể do mạng hoặc Cloudflare rate limit 429)')),
+        25000
+      );
+    });
 
     await Promise.race([loginPromise, timeoutPromise]);
+    clearTimeout(timeoutId);
     console.log('[Discord] Đã gửi thông tin đăng nhập thành công!');
   } catch (err) {
+    if (timeoutId) clearTimeout(timeoutId);
     isConnecting = false;
     lastLoginError = err;
     currentBotStatus = `LOGIN_FAILED: ${err.message}`;
     console.error('[Discord Lỗi Đăng Nhập]:', err.message);
+
+    // Luôn dọn dẹp Client vừa fail để tránh leak background retry của discord.js
+    safeDestroyClient(client);
 
     // Nếu lỗi do Privileged Intents chưa bật trên Discord Developer Portal
     if (err.message && (err.message.includes('disallowed intents') || err.code === 'DisallowedIntents')) {
@@ -364,21 +490,38 @@ async function initBot(intents, isFallback = false) {
     }
 
     if (err.code === 'TokenInvalid' || err.message?.includes('401')) {
+      currentBotStatus = 'TOKEN_INVALID';
       console.error('==> NGUYÊN NHÂN: Token Discord không chính xác hoặc đã bị Reset trên Discord Developer Portal!');
       console.error('==> HÃY VÀO THẺ BOT TRÊN DISCORD DEV PORTAL, BẤM RESET TOKEN VÀ CẬP NHẬT LẠI TRÊN RENDER.');
       return;
     }
 
-    // Tự động lên lịch thử kết nối lại sau 30 giây
-    scheduleReconnect(intents, isFallback);
+    const msgLower = String(err.message || '').toLowerCase();
+    if (sawGlobalRateLimit || err.status === 429 || msgLower.includes('429') || msgLower.includes('rate limit')) {
+      const waitSec = recordRateLimit(rateLimitRetryAfterSec, err.message);
+      currentBotStatus = 'BLOCKED_BY_CLOUDFLARE_429';
+      scheduleReconnect(intents, isFallback, waitSec * 1000);
+      return;
+    }
+
+    networkFailureCount += 1;
+    const netDelayMs = Math.min(30000 * Math.pow(2, Math.min(networkFailureCount - 1, 3)), 300000);
+    scheduleReconnect(intents, isFallback, netDelayMs);
   }
 }
 
-// Bắt đầu kết nối
+// Bắt đầu kết nối (kèm giãn nhịp STARTUP_DELAY để tránh dồn request)
 if (token) {
-  initBot([
+  const initialIntents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-  ]);
+  ];
+  if (STARTUP_DELAY_SEC > 0) {
+    const waitMs = STARTUP_DELAY_SEC * 1000 + Math.round(200 + Math.random() * 1800);
+    console.log(`[Sheriff] Chờ giãn nhịp khởi động ${(waitMs / 1000).toFixed(1)}s để tránh dồn request Discord...`);
+    setTimeout(() => initBot(initialIntents), waitMs);
+  } else {
+    initBot(initialIntents);
+  }
 }

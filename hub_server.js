@@ -2,12 +2,35 @@
 // Multi-Bot Master — Central Gateway, Reverse Proxy & Telemetry Dashboard
 // ==============================================================================
 const http = require('node:http');
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const WIDGET_PORT = parseInt(process.env.WIDGET_PORT || '3005', 10);
 const WIDGET_URL = process.env.WIDGET_URL || 'http://192.168.1.129:3000/';
+const COOLDOWN_FILE = path.join(os.tmpdir(), 'multibot_discord_429.json');
 const startTime = Date.now();
+
+function getDiscordRateLimitStatus() {
+  try {
+    if (fs.existsSync(COOLDOWN_FILE)) {
+      const data = JSON.parse(fs.readFileSync(COOLDOWN_FILE, 'utf8'));
+      const blockedUntilMs = Number(data.blocked_until || 0) * 1000;
+      const remainingSeconds = Math.max(0, Math.ceil((blockedUntilMs - Date.now()) / 1000));
+      if (remainingSeconds > 0) {
+        return {
+          active: true,
+          remainingSeconds,
+          attempts: Number(data.attempts || 1),
+          source: data.source || 'Bot',
+          reason: data.reason || '429 Too Many Requests',
+        };
+      }
+    }
+  } catch {}
+  return { active: false, remainingSeconds: 0 };
+}
 
 // Proxy helper for Widget HTTP requests
 function proxyToWidget(req, res, targetPath) {
@@ -111,6 +134,7 @@ const server = http.createServer((req, res) => {
       status: 'healthy',
       uptimeSeconds: Math.floor(uptimeSec),
       uptimeHuman: formatUptime(uptimeSec),
+      discordRateLimit: getDiscordRateLimitStatus(),
       systemMemory: {
         totalMb: totalMemMb,
         freeMb: freeMemMb,
@@ -142,6 +166,13 @@ const server = http.createServer((req, res) => {
     const bots = getBotStatuses();
     const botKeys = Object.keys(bots);
     const configuredCount = botKeys.filter(k => bots[k].configured).length;
+    const rateLimit = getDiscordRateLimitStatus();
+    const rateLimitBanner = rateLimit.active
+      ? `<div style="background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.45); color: #fde047; border-radius: 12px; padding: 14px 18px; margin-bottom: 22px; font-size: 0.92rem; line-height: 1.5;">
+          ⚠️ <strong>Cloudflare Rate Limit 429 (IP Render dùng chung):</strong> Các bot đang tạm nghỉ an toàn thêm <strong>${rateLimit.remainingSeconds}s</strong> (lần thử #${rateLimit.attempts}, phát hiện bởi ${rateLimit.source}) để không spam API Discord.
+          <br><span style="color: #cbd5e1; font-size: 0.85rem;">💡 Mẹo khắc phục vĩnh viễn nếu tình trạng 429 lặp lại: Tạo Web Service mới trên Render chọn Region <strong>Singapore</strong> hoặc <strong>Frankfurt</strong>, hoặc thêm biến <code>BOT_PROXY</code>.</span>
+        </div>`
+      : '';
 
     const html = `<!DOCTYPE html>
 <html lang="vi">
@@ -325,8 +356,10 @@ const server = http.createServer((req, res) => {
   <div class="container">
     <header>
       <h1>MultiBot Orchestrator</h1>
-      <p class="subtitle">5 Discord Bots Running Concurrently in 1 Single 24/7 Container</p>
+      <p class="subtitle">4 Server Bots on Render + Local Home Widget Dashboard</p>
     </header>
+
+    ${rateLimitBanner}
 
     <div class="metrics-bar">
       <div class="metric-card">

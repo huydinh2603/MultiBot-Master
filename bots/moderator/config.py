@@ -1,6 +1,10 @@
 import os
+import sys
 from dotenv import load_dotenv
 import discord
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common_guard import sanitize_token
 
 try:
     import certifi
@@ -12,7 +16,11 @@ except ImportError:
 load_dotenv()
 
 # Discord Bot Token
-DISCORD_TOKEN = os.getenv("MODERATOR_TOKEN") or os.getenv("DISCORD_TOKEN", "")
+DISCORD_TOKEN = sanitize_token(
+    os.getenv("MODERATOR_TOKEN")
+    or os.getenv("TOKEN_MODERATOR")
+    or os.getenv("DISCORD_TOKEN", "")
+)
 
 # Prefix cho lệnh legacy
 COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!")

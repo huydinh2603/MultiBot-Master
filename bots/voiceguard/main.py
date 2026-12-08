@@ -2,6 +2,8 @@ import os
 import sys
 import gc
 import re
+import time
+import socket
 import random
 import signal
 import asyncio
@@ -376,6 +378,223 @@ async def play_next_song():
 # ---------------------------------------------------------------------------
 # Quản lý Voice Channel & Keepalive
 # ---------------------------------------------------------------------------
+_voice_patch_applied = False
+
+
+def _enable_voice_tcp_keepalive(ws_wrapper) -> None:
+    """Bật SO_KEEPALIVE cho TCP socket của Voice WebSocket để giảm rớt 1006 trên Wi-Fi/NAT."""
+    try:
+        raw_ws = getattr(ws_wrapper, "ws", None)
+        conn = getattr(raw_ws, "_conn", None)
+        transport = getattr(conn, "transport", None)
+        sock = transport.get_extra_info("socket") if transport else None
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except Exception:
+        pass
+
+
+async def _try_seamless_voice_resume(state, reason_label) -> bool:
+    """Thử RESUME trực tiếp Voice WebSocket (OP 7) mà KHÔNG gửi channel=None làm bot bị out/vào lại."""
+    from discord.errors import ConnectionClosed
+    from discord.gateway import DiscordVoiceWebSocket
+    from discord.utils import MISSING
+    from discord.voice_state import ConnectionFlowState
+
+    vc = getattr(state, "voice_client", None)
+    channel = getattr(vc, "channel", None) if vc else None
+    if (
+        not state.endpoint
+        or not state.server_id
+        or not state.session_id
+        or not state.token
+        or state.secret_key is MISSING
+        or channel is None
+        or getattr(state, "_expecting_disconnect", False)
+    ):
+        return False
+
+    saved_secret_key = state.secret_key
+    saved_seq_ack = getattr(state.ws, "seq_ack", -1) if state.ws is not MISSING else -1
+    fatal_codes = (4004, 4006, 4014, 4021, 4022)
+
+    for attempt, delay in enumerate((0.5, 1.5, 3.0), start=1):
+        if getattr(state, "_expecting_disconnect", False) or state.state is ConnectionFlowState.disconnected:
+            return False
+
+        me = getattr(channel.guild, "me", None) if getattr(channel, "guild", None) else None
+        if not me or not me.voice or not me.voice.channel or me.voice.channel.id != channel.id:
+            return False
+
+        await asyncio.sleep(delay)
+
+        old_ws = state.ws
+        if old_ws is not MISSING:
+            try:
+                await old_ws.close()
+            except Exception:
+                pass
+
+        resumed_event = asyncio.Event()
+        orig_hook = state.hook
+
+        async def _resume_hook(ws_obj, msg):
+            if isinstance(msg, dict) and msg.get("op") == ws_obj.RESUMED:
+                resumed_event.set()
+            if orig_hook is not None:
+                await orig_hook(ws_obj, msg)
+
+        new_ws = None
+        try:
+            new_ws = await DiscordVoiceWebSocket.from_connection_state(
+                state,
+                resume=True,
+                hook=_resume_hook,
+                seq_ack=saved_seq_ack,
+            )
+            _enable_voice_tcp_keepalive(new_ws)
+            state.ws = new_ws
+            state.state = ConnectionFlowState.websocket_connected
+
+            deadline = time.monotonic() + min(float(getattr(state, "timeout", 30.0) or 30.0), 12.0)
+            while not resumed_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("Timed out waiting for Voice RESUMED")
+                await asyncio.wait_for(new_ws.poll_event(), timeout=remaining)
+
+            new_ws.secret_key = saved_secret_key
+            if orig_hook is not None:
+                new_ws._hook = orig_hook
+            else:
+                new_ws.__dict__.pop("_hook", None)
+            state.state = ConnectionFlowState.connected
+            state._expecting_disconnect = False
+            logging.info(
+                f"Đã RESUME ngầm Voice WebSocket sau lỗi {reason_label} "
+                f"(lần {attempt}/3) — giữ nguyên trong phòng không out!"
+            )
+            return True
+        except ConnectionClosed as cc:
+            if new_ws is not None:
+                try:
+                    await new_ws.close()
+                except Exception:
+                    pass
+            if cc.code in fatal_codes:
+                logging.warning(f"Discord từ chối Voice RESUME (code {cc.code}), cần handshake lại.")
+                return False
+            logging.warning(f"Voice RESUME lần {attempt}/3 gặp close {cc.code}, thử lại...")
+        except (asyncio.TimeoutError, aiohttp.ClientError, OSError) as net_err:
+            if new_ws is not None:
+                try:
+                    await new_ws.close()
+                except Exception:
+                    pass
+            logging.warning(f"Voice RESUME lần {attempt}/3 lỗi mạng ({net_err}), thử lại...")
+        except Exception as err:
+            if new_ws is not None:
+                try:
+                    await new_ws.close()
+                except Exception:
+                    pass
+            logging.warning(f"Voice RESUME lần {attempt}/3 gặp lỗi ({err}), thử lại...")
+
+    return False
+
+
+def patch_discord_voice_resilience() -> None:
+    """Vá discord.py VoiceConnectionState để RESUME ngầm khi Voice WS rớt 1006/TimeoutError thay vì out phòng."""
+    global _voice_patch_applied
+    if _voice_patch_applied:
+        return
+
+    from discord.backoff import ExponentialBackoff
+    from discord.errors import ConnectionClosed
+    from discord.gateway import DiscordVoiceWebSocket
+    from discord.voice_state import ConnectionFlowState, VoiceConnectionState
+
+    orig_from_state = DiscordVoiceWebSocket.from_connection_state.__func__
+
+    @classmethod
+    async def _patched_from_connection_state(cls, state, *, resume=False, hook=None, seq_ack=-1):
+        ws = await orig_from_state(cls, state, resume=resume, hook=hook, seq_ack=seq_ack)
+        _enable_voice_tcp_keepalive(ws)
+        return ws
+
+    DiscordVoiceWebSocket.from_connection_state = _patched_from_connection_state
+
+    async def _patched_poll_voice_ws(self, reconnect: bool) -> None:
+        backoff = ExponentialBackoff()
+        while True:
+            try:
+                await self.ws.poll_event()
+            except asyncio.CancelledError:
+                return
+            except (ConnectionClosed, asyncio.TimeoutError) as exc:
+                if isinstance(exc, ConnectionClosed):
+                    if exc.code == 1000:
+                        if not self._expecting_disconnect:
+                            logging.info("Disconnecting from voice normally, close code %d.", exc.code)
+                            await self.disconnect()
+                        break
+
+                    if exc.code in (4014, 4022):
+                        if self._disconnected.is_set():
+                            logging.info("Disconnected from voice by discord, close code %d.", exc.code)
+                            await self.disconnect()
+                            break
+
+                        logging.info("Disconnected from voice by force... potentially reconnecting.")
+                        successful = await self._potential_reconnect()
+                        if not successful:
+                            logging.info("Reconnect unsuccessful, disconnecting...")
+                            if self.state is not ConnectionFlowState.disconnected:
+                                await self.disconnect()
+                            break
+                        backoff = ExponentialBackoff()
+                        continue
+
+                    if exc.code == 4021:
+                        logging.warning("Ratelimited while connecting to voice (4021). Disconnecting...")
+                        if self.state is not ConnectionFlowState.disconnected:
+                            await self.disconnect()
+                        break
+
+                if not reconnect:
+                    await self.disconnect()
+                    raise
+
+                reason_label = exc.code if isinstance(exc, ConnectionClosed) else "TimeoutError"
+                if not isinstance(exc, ConnectionClosed) or exc.code not in (4004, 4006, 4014, 4021, 4022):
+                    if await _try_seamless_voice_resume(self, reason_label):
+                        backoff = ExponentialBackoff()
+                        continue
+
+                retry = backoff.delay()
+                logging.warning(
+                    f"Voice WebSocket ({reason_label}) không thể resume ngầm. Reconnect sau {retry:.2f}s..."
+                )
+                await asyncio.sleep(retry)
+                await self.disconnect(cleanup=False)
+
+                try:
+                    await self._connect(
+                        reconnect=reconnect,
+                        timeout=self.timeout,
+                        self_deaf=(self.self_voice_state or self).self_deaf,
+                        self_mute=(self.self_voice_state or self).self_mute,
+                        resume=False,
+                    )
+                except asyncio.TimeoutError:
+                    logging.warning("Could not connect to voice... Retrying...")
+                    continue
+
+    VoiceConnectionState._poll_voice_ws = _patched_poll_voice_ws
+    _voice_patch_applied = True
+    logging.info("Đã kích hoạt cơ chế Seamless Voice RESUME chống out phòng (fix 1006).")
+
+
 def is_bot_in_target_channel(guild: discord.Guild, target_id: int) -> bool:
     """Kiem tra xem bot co thuc su dang o trong phong voice muc tieu hay khong."""
     if not guild or not target_id:
@@ -445,14 +664,23 @@ async def connect_to_voice(channel: discord.VoiceChannel):
             logging.error(f"Loi khi ket noi vao voice room '{channel.name}': {e}")
 
 
-@tasks.loop(seconds=15)
+@tasks.loop(seconds=10)
 async def voice_keepalive():
-    """Gui frame silence (Opus RFC 6716) dinh ky 15 giay qua UDP khi KHONG CO NHAC DANG PHAT.
-    Ngan chan Discord RTC server ngat ket noi do khong co du lieu am thanh (inactivity/idle timeout).
-    Ton 0% CPU va chi ton 3 bytes bang thong moi 15 giay."""
+    """Gui frame silence (Opus RFC 6716) dinh ky 10 giay qua UDP khi KHONG CO NHAC DANG PHAT.
+    Ngan chan Discord RTC server va NAT router dong ket noi UDP do idle timeout.
+    Ton 0% CPU va chi ton 3 bytes bang thong moi 10 giay."""
+    from discord.utils import MISSING
     for vc in bot.voice_clients:
         try:
-            if vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused():
+            conn = getattr(vc, "_connection", None)
+            if (
+                vc
+                and vc.is_connected()
+                and conn is not None
+                and getattr(conn, "socket", MISSING) is not MISSING
+                and not vc.is_playing()
+                and not vc.is_paused()
+            ):
                 vc.send_audio_packet(OPUS_SILENCE_FRAME, encode=False)
         except Exception as e:
             logging.debug(f"[KeepAlive] Loi gui packet: {e}")
@@ -537,6 +765,11 @@ def register_bot_handlers(target_bot: commands.Bot) -> commands.Bot:
                     channel = None
 
             if channel and isinstance(channel, discord.VoiceChannel):
+                if channel.rtc_region is None:
+                    logging.info(
+                        f"Lưu ý: Kênh '{channel.name}' đang để Voice Region='Automatic'. "
+                        "Nếu Discord hay phân server EU/Frankfurt gây rớt 1006, hãy đổi Region Override sang 'singapore' trong Discord."
+                    )
                 if not is_bot_in_target_channel(channel.guild, channel.id):
                     await connect_to_voice(channel)
                 else:
@@ -557,8 +790,10 @@ def register_bot_handlers(target_bot: commands.Bot) -> commands.Bot:
 
             # Truong hop 1: Bot bi ngat ket noi (after.channel is None)
             if after.channel is None:
-                logging.warning("Bot bi ngat ket noi khoi voice room. Cho 2 giay kiem tra trang thai...")
-                await asyncio.sleep(2)
+                logging.warning("Bot bi ngat ket noi khoi voice room. Cho 3 giay kiem tra trang thai...")
+                await asyncio.sleep(3)
+                if connect_lock and connect_lock.locked():
+                    return
                 channel = target_bot.get_channel(target_channel_id)
                 if not channel:
                     try:
@@ -978,6 +1213,7 @@ async def async_main():
 
 
 def main():
+    patch_discord_voice_resilience()
     # Khoi dong Web Server mini de Render / Koyeb / UptimeRobot giu ket noi
     start_keep_alive()
     try:
